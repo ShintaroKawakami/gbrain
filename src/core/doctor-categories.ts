@@ -90,7 +90,7 @@ export const BRAIN_CHECK_NAMES: ReadonlySet<string> = new Set([
   'trust_release_unpreviewed_fields',
   // Held writes the v333 upgrade could not tie to one page (doctor/checks/write-gate-hold-ambiguous.ts).
   'write_gate_hold_ambiguous',
-  // Held writes whose page was renamed or removed (doctor/checks/write-gate-holds-stranded.ts).
+  // Held writes no live page matches: held for a soft-deleted page, or for no page (doctor/checks/write-gate-holds-stranded.ts).
   'write_gate_holds_stranded',
   'credential_projection_pending',
   'derived_visibility',
@@ -135,6 +135,8 @@ export const BRAIN_CHECK_NAMES: ReadonlySet<string> = new Set([
   'unwithdrawn_facts',
   'purged_page_facts',
   'loop_facts_drift',
+  // #9906: people promotes that stopped before their receipt settled (doctor/checks/people-promotions.ts).
+  'people_promotions_pending',
   'ontology_facts_fenced',
   'orphan_persistence_bindings',
   'foreign_ownership_marker',
@@ -191,6 +193,8 @@ export const BRAIN_CHECK_NAMES: ReadonlySet<string> = new Set([
   'extract_atoms_backlog',
   // #6325: managed atom origins held after repeated extraction failures.
   'extract_atoms_held_failed',
+  // #9820: batch route batches that need a pickup or a person, and answers unapplied for 3 days.
+  'model_batches_stuck',
   'extract_health',
   // Large pages A7: page extractions that read only part of their input.
   'extraction_input_truncated',
@@ -280,12 +284,24 @@ export const BRAIN_CHECK_NAMES: ReadonlySet<string> = new Set([
   'unlinked_facts',
   // GST-1158: QM's proposed writes awaiting the owner (doctor/checks/memory-proposals.ts).
   'memory_proposals_pending',
+  // L1: the owner and company agent policies' state (doctor/checks/policy-valid.ts).
+  'policy_valid',
+  // GST-4183 3c-B: served.json against the approvals, the policy hooks' file fallback (doctor/checks/policy-served.ts).
+  'policy_served_mismatch',
+  // GST-4183 3c-B part 2: each harness here runs the policy hook while enforced (doctor/checks/policy-hook.ts).
+  'policy_hook_missing',
+  // C2: confirmed standing rules whose keyless checks fail (doctor/checks/rules-regression.ts).
+  'rules_regression',
   // #7160: title-prefixed person pages that likely duplicate an unprefixed page (preview only).
   'person_title_duplicates',
   // plan autoplan-20261117192252 PR 1: likely duplicate person and company pages (read-only, gbrain dedupe --preview).
   'entity_duplicates',
+  // GST-3609 PR C: the person links gbrain dedupe auto --apply made in the last 24 hours (informational, always ok).
+  'dedupe_auto_links',
   // Nightly learning: the newest learning_derive run and the kept/undone share of the note (doctor/checks/learning-note.ts).
   'learning_note',
+  // Onboarding PR 2: whether the first-session suggestion is armed and why not (doctor/checks/first-session-suggestion.ts).
+  'first_session_suggestion',
   // Git-canonical G1: the database compared with the commit at HEAD per source, informational (doctor/checks/db-ahead-of-git.ts).
   'db_ahead_of_git',
   // Git-canonical G3: how far each strict source's index trails HEAD (doctor/checks/git-index-lag.ts).
@@ -361,6 +377,10 @@ export const SKILL_CHECK_NAMES: ReadonlySet<string> = new Set([
   'skill_preconditions',
   // Skill size, growth since the last diet, triggers, and drift against this gbrain (gbrain skillpack health).
   'skill_health',
+  // Skill-saved hooks: unsafe hooks that never run, and each hook's last outcome (gbrain skills hooks).
+  'skill_save_hooks',
+  // Personal skill follow state: quarantined revisions and revoked enrollments (gbrain skills follow-dir).
+  'skill_follow_health',
   // Skillpack update journals (crash-pending updates, kept backups).
   'skillpack_update_incomplete',
   'skillpack_backups',

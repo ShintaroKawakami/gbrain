@@ -10,12 +10,14 @@
  * The epoch id is a hash of the inputs and of the epoch it replaces, so children that open the same new epoch
  * concurrently agree on it, and a return to earlier inputs is still a new epoch (it must not revive old rows).
  */
-import { createHash } from 'node:crypto';
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { detectAddonTarget } from '../core/rust-engine/addon-target.ts';
 import { VERSION } from '../version.ts';
+import { runningEpochInputs } from './epoch-inputs.ts';
 import { appendFault, type ShadowFault } from './ledger.ts';
+import { shadowAdapterVersion } from './adapter-identity.ts';
 
 export interface EpochInputs {
   seed_id: string;
@@ -65,56 +67,109 @@ export function capabilitySetHash(capabilities: Iterable<string>): string {
   return sha(JSON.stringify([...capabilities].sort())).slice(0, 16);
 }
 
-/** The manifest, or null when it is absent or not a manifest. */
-export function readEpoch(dir: string): EpochManifest | null {
+/** What reading the manifest found: an epoch, no manifest file at all (no epoch has opened yet), or a manifest that is there and cannot be used (a read error, a torn or foreign file). The last is never the same as the second. */
+export type EpochRead = { kind: 'epoch'; epoch: EpochManifest } | { kind: 'absent' } | { kind: 'unreadable' };
+
+/**
+ * The manifest as the file holds it, whatever build wrote it. ONLY for code that must see an epoch another build opened: the child that decides
+ * whether to rotate it and chains the new epoch from it (`ensureEpoch`), and the writers that tag what they record with the epoch the child
+ * counts under (the serving process, the reconcile and write-comparison passes). Anything that reports or counts evidence reads `readEpochState`.
+ */
+export function readEpochStateRaw(dir: string): EpochRead {
+  let text: string;
+  try { text = readFileSync(epochPath(dir), 'utf8'); } catch (e) { return (e as NodeJS.ErrnoException).code === 'ENOENT' ? { kind: 'absent' } : { kind: 'unreadable' }; }
   try {
-    const m = JSON.parse(readFileSync(epochPath(dir), 'utf8')) as EpochManifest;
+    const m = JSON.parse(text) as EpochManifest;
     const i = m?.inputs;
-    if (!(m?.version === 1 && typeof m.epoch_id === 'string' && Number.isFinite(Date.parse(m.started_at)) && i && typeof i.seed_id === 'string')) return null;
+    if (!(m?.version === 1 && typeof m.epoch_id === 'string' && Number.isFinite(Date.parse(m.started_at)) && i && typeof i.seed_id === 'string')) return { kind: 'unreadable' };
     const b = m.build;
     const ok = b && typeof b === 'object' && (b.gbrain_commit === null || typeof b.gbrain_commit === 'string') && typeof b.gbrain_version === 'string' && (b.addon_target === null || typeof b.addon_target === 'string');
-    return ok ? m : { ...m, build: undefined };
-  } catch { return null; } // silent-read-ok: no readable manifest is no epoch; the status leaves every count absent
+    return { kind: 'epoch', epoch: ok ? m : { ...m, build: undefined } };
+  } catch { return { kind: 'unreadable' }; } // silent-read-ok: not silent; the caller that needs the manifest reads it as a failure, never as no epoch
+}
+
+/** The raw manifest (see {@link readEpochStateRaw}), or null when it is absent or not a manifest. */
+export function readEpochRaw(dir: string): EpochManifest | null {
+  const read = readEpochStateRaw(dir);
+  return read.kind === 'epoch' ? read.epoch : null; // silent-read-ok: no readable manifest is no epoch; the caller opens one or leaves every count absent
+}
+
+/** True when `inputs` are exactly the running build's (every one of the six). */
+function isRunningBuild(dir: string, inputs: EpochInputs): boolean {
+  const running = runningEpochInputs(dir);
+  return running !== null && canonical(running) === canonical(inputs); // inputs that cannot be computed here match nothing
+}
+
+/**
+ * What a reader that counts evidence finds: the manifest only while it names THIS build's candidate. After an upgrade the manifest on disk is the
+ * older build's until a child of this build opens a new epoch; its evidence is not this build's, so it reads as `absent` (no epoch, no shadow days,
+ * no write count: missing evidence, never unreadable and never current). Every input is compared, and an input that cannot be computed in this
+ * process (no seed, an addon that will not load) makes the manifest no evidence as well.
+ */
+export function readEpochState(dir: string): EpochRead {
+  const read = readEpochStateRaw(dir);
+  return read.kind === 'epoch' && !isRunningBuild(dir, read.epoch.inputs) ? { kind: 'absent' } : read;
+}
+
+/** The manifest of the running build's epoch (see {@link readEpochState}), or null when there is none yet or it belongs to another build. */
+export function readEpoch(dir: string): EpochManifest | null {
+  const read = readEpochState(dir);
+  return read.kind === 'epoch' ? read.epoch : null; // silent-read-ok: no readable current manifest is no epoch; the status leaves every count absent
 }
 
 const lockPath = (dir: string): string => join(dir, 'evidence', 'epoch.lock');
-const LOCK_STALE_MS = 30_000;
 const LOCK_WAIT_MS = 10_000;
 
 const sleepSync = (ms: number): void => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
 
-/** A lock is stale when its holder process is gone, or (holder unknown) when it is older than LOCK_STALE_MS. */
-function staleLock(path: string): boolean {
-  try {
-    const pid = Number.parseInt(readFileSync(path, 'utf8'), 10);
-    if (Number.isInteger(pid) && pid > 0) {
-      try { process.kill(pid, 0); } catch (e) { return (e as NodeJS.ErrnoException).code !== 'EPERM'; }
-      return false;
-    }
-    return Date.now() - statSync(path).mtimeMs > LOCK_STALE_MS;
-  } catch { return false; } // silent-read-ok: a lock that cannot be read is treated as held; the wait then times out and the caller records no epoch
+/** A lock is stale only when its text names a holder process that is gone. A lock that names none (empty: a crash between creating it and writing it, or a creation still in progress) is never taken over: it is not told apart from a new one, so it refuses the lock until removed by hand. `text` is what the lock file said when it was read. */
+function staleLock(text: string): boolean {
+  const pid = Number.parseInt(text, 10);
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return false; } catch (e) { return (e as NodeJS.ErrnoException).code !== 'EPERM'; }
 }
 
-/** Creates the lock file exclusively (O_EXCL): true when this process now holds it, false when another does. */
-function tryCreateLock(path: string): boolean {
-  try { const fd = openSync(path, 'wx', 0o600); writeSync(fd, String(process.pid)); closeSync(fd); return true; } catch (e) {
+/** Creates a file exclusively (O_EXCL) holding `body`: true when this process now holds it, false when another does. */
+function tryCreateLock(path: string, body: string): boolean {
+  try { const fd = openSync(path, 'wx', 0o600); writeSync(fd, body); closeSync(fd); return true; } catch (e) {
     if ((e as NodeJS.ErrnoException).code === 'EEXIST') return false;
     throw e;
   }
 }
 
-/** Runs `fn` while holding `<dir>/evidence/epoch.lock` (created O_EXCL), so children in other processes take turns. */
-function withEpochLock<T>(dir: string, fn: () => T): T {
-  mkdirSync(join(dir, 'evidence'), { recursive: true, mode: 0o700 });
-  const path = lockPath(dir);
-  const deadline = Date.now() + LOCK_WAIT_MS;
+const readText = (path: string): string | null => { try { return readFileSync(path, 'utf8'); } catch { return null; } }; // silent-read-ok: no readable lock is never taken over
+const removeIfOurs = (path: string, body: string): void => { try { if (readText(path) === body) unlinkSync(path); } catch { /* already gone */ } };
+
+/**
+ * Runs `fn` while holding the lock file at `path` (created O_EXCL; its text is `<pid>:<token>`), so processes take turns. Throws (`epoch_lock_timeout`)
+ * when it stays held. The directory must exist. A lock whose holder is gone is taken over only through `<path>.takeover`, created exclusively: the
+ * taker re-reads the lock under it and removes it only if it is still the very text it judged dead, so two takers never both enter and a lock another
+ * process just created is never removed (the drill lock's pattern). A takeover file a crash left behind refuses the lock until it is removed by hand.
+ * The release removes the lock only while it is still ours. `seams` are for tests: `afterJudged` runs right after a lock was judged dead, `waitMs` shortens the wait. A lock with no holder named in it (empty) is never taken over.
+ */
+export function withLock<T>(path: string, fn: () => T, seams: { afterJudged?: () => void; waitMs?: number } = {}): T {
+  const body = `${process.pid}:${randomBytes(6).toString('hex')}`;
+  const deadline = Date.now() + (seams.waitMs ?? LOCK_WAIT_MS);
   for (;;) {
-    if (tryCreateLock(path)) break;
-    if (staleLock(path)) { try { unlinkSync(path); } catch { /* another process took it first */ } continue; }
-    if (Date.now() > deadline) throw Object.assign(new Error('the evidence epoch lock is held'), { code: 'epoch_lock_timeout' });
+    if (tryCreateLock(path, body)) break;
+    const seen = readText(path);
+    if (seen !== null && staleLock(seen)) {
+      seams.afterJudged?.();
+      if (tryCreateLock(`${path}.takeover`, body)) {
+        try { if (readText(path) === seen) unlinkSync(path); } catch { /* already gone */ } /* silent-read-ok: a lock that is already gone needs no removal; the loop then creates it */ finally { removeIfOurs(`${path}.takeover`, body); }
+        continue;
+      }
+    }
+    if (Date.now() > deadline) throw Object.assign(new Error('the lock is held'), { code: 'epoch_lock_timeout' });
     sleepSync(20);
   }
-  try { return fn(); } finally { try { unlinkSync(path); } catch { /* already gone */ } }
+  try { return fn(); } finally { removeIfOurs(path, body); }
+}
+
+/** The epoch manifest's lock, `<dir>/evidence/epoch.lock`. */
+function withEpochLock<T>(dir: string, fn: () => T): T {
+  mkdirSync(join(dir, 'evidence'), { recursive: true, mode: 0o700 });
+  return withLock(lockPath(dir), fn);
 }
 
 /**
@@ -124,10 +179,10 @@ function withEpochLock<T>(dir: string, fn: () => T): T {
  * agree on one epoch. Throws (`epoch_lock_timeout`) when the lock stays held: the caller then has no epoch.
  */
 export function ensureEpoch(dir: string, inputs: EpochInputs, now: number = Date.now(), build?: EpochBuild): EpochManifest {
-  const quick = readEpoch(dir);
+  const quick = readEpochRaw(dir);
   if (quick && canonical(quick.inputs) === canonical(inputs)) return quick;
   return withEpochLock(dir, () => {
-    const current = readEpoch(dir);
+    const current = readEpochRaw(dir); // the manifest being replaced, whatever build opened it: the new epoch id chains from it
     if (current && canonical(current.inputs) === canonical(inputs)) return current;
     const next: EpochManifest = {
       version: 1, started_at: new Date(now).toISOString(), inputs, ...(build ? { build } : {}),
@@ -142,7 +197,7 @@ export function ensureEpoch(dir: string, inputs: EpochInputs, now: number = Date
 }
 
 /**
- * The epoch id a long-lived process sees: the manifest's, re-read at most every `ttlMs`. A serving process notes each
+ * The epoch id a long-lived process sees: the manifest's (raw: whatever build opened it, since this process tags what it records with the epoch the child counts under), re-read at most every `ttlMs`. A serving process notes each
  * call under the epoch current at that moment, so a rotation is seen within `ttlMs`.
  */
 export function epochWatch(dir: string, now: () => number = Date.now, ttlMs = 1_000): () => string | null {
@@ -150,20 +205,17 @@ export function epochWatch(dir: string, now: () => number = Date.now, ttlMs = 1_
   let id: string | null = null;
   return () => {
     const t = now();
-    if (t - checked >= ttlMs) { checked = t; id = readEpoch(dir)?.epoch_id ?? null; }
+    if (t - checked >= ttlMs) { checked = t; id = readEpochRaw(dir)?.epoch_id ?? null; }
     return id;
   };
 }
 
 /**
- * The version of the TS adapter that turns the Rust store's answers into engine results (src/core/rust-engine/
- * store-members/**, store-codec.ts, members.ts). It is an epoch input: bump it with any change to that mapping.
- * test/shadow-evidence.test.ts pins it to a digest of those files, so a change that forgets to bump it fails CI.
+ * The adapter identity an epoch records: the TS adapter version, the engine ABI and the addon's catalog version. The
+ * adapter version is computed from the adapter's source text and the shadow rule tags (adapter-identity.ts); nobody
+ * edits it by hand. `adapterVersion` replaces it (tests and the child's seams).
  */
-export const SHADOW_ADAPTER_VERSION = 4;
-
-/** The adapter identity an epoch records: the adapter version, the engine ABI and the addon's catalog version. */
-export function adapterIdentity(abi: number, catalog: string, adapterVersion: number = SHADOW_ADAPTER_VERSION): string {
+export function adapterIdentity(abi: number, catalog: string, adapterVersion: number | string = shadowAdapterVersion()): string {
   return `adapter${adapterVersion}.abi${abi}.catalog${catalog}`;
 }
 

@@ -43,6 +43,14 @@
       },
       {
         "category": "skill",
+        "name": "skill_save_hooks"
+      },
+      {
+        "category": "skill",
+        "name": "skill_follow_health"
+      },
+      {
+        "category": "skill",
         "name": "skillpack_update_incomplete"
       },
       {
@@ -526,6 +534,10 @@
         "name": "schema_function_bodies"
       },
       {
+        "category": "meta",
+        "name": "schema_pack_active"
+      },
+      {
         "category": "ops",
         "name": "rls_event_trigger"
       },
@@ -780,6 +792,10 @@
       {
         "category": "brain",
         "name": "loop_facts_drift"
+      },
+      {
+        "category": "brain",
+        "name": "people_promotions_pending"
       },
       {
         "category": "brain",
@@ -1055,7 +1071,27 @@
       },
       {
         "category": "brain",
+        "name": "first_session_suggestion"
+      },
+      {
+        "category": "brain",
         "name": "memory_proposals_pending"
+      },
+      {
+        "category": "brain",
+        "name": "policy_valid"
+      },
+      {
+        "category": "brain",
+        "name": "policy_served_mismatch"
+      },
+      {
+        "category": "brain",
+        "name": "policy_hook_missing"
+      },
+      {
+        "category": "brain",
+        "name": "rules_regression"
       },
       {
         "category": "brain",
@@ -1179,6 +1215,10 @@
       },
       {
         "category": "brain",
+        "name": "model_batches_stuck"
+      },
+      {
+        "category": "brain",
         "name": "conversation_detection_ambiguous"
       },
       {
@@ -1256,6 +1296,10 @@
       {
         "category": "brain",
         "name": "entity_duplicates"
+      },
+      {
+        "category": "brain",
+        "name": "dedupe_auto_links"
       },
       {
         "category": "brain",

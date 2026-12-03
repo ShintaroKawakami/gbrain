@@ -13,16 +13,17 @@ import { OperationError, opError } from '../ops/contract.ts';
 import type { Action } from '../agent-output.ts';
 import type { RegistryCode } from '../error-registry.ts';
 import { currentSubmissionAuthority } from '../minions/submission-authority.ts';
+import { recordF6SyncCommitted } from '../facts/f6-incremental.ts';
 import { sealPageTextProjection } from '../page-state/projections.ts';
 import { loadActivePackForEngine } from '../schema-pack/engine-resolution.ts';
-import { authorizeStoredRequest, authorizeWrite, LOCAL_WRITER_SQL } from './authority.ts';
+import { authorizeStoredRequest, authorizeWrite, sharedWriterRow } from './authority.ts';
 import { MIRROR_READ_ONLY_SQL } from './mirror-read-only.ts';
 import { registerEngineView } from './switches.ts';
 import { SLUG_ROOT_MODE_SQL } from '../sync-anchor.ts';
 import { materializeTimeline, prepareCanonicalProjections } from './canonical-projections.ts';
 import { digest, sha256 } from './digest.ts';
 import { admitWriteInTransaction, assertReplayIntent, getWriteRequest, getWriteRequestById, intentDigest, receiptFor } from './journal.ts';
-import { acquireWorktree, containsPath, getWorktreeBinding, probeWorktreeWriter, readManagedMode, WORKTREE_BINDING_SQL, type WorktreeBinding } from './ownership.ts';
+import { acquireWorktree, containsPath, getWorktreeBinding, probeWorktreeWriter, readManagedMode, type WorktreeBinding } from './ownership.ts';
 import { hostIdFor } from './identity.ts';
 import { assertPersistenceAccepting, startPersistenceConsumer, waitForWrite, writeResponse } from './service.ts';
 import { maintenancePublishWaitMs } from './maintenance-wait.ts';
@@ -50,7 +51,7 @@ import { FACTS_FENCE_BEGIN } from '../facts-fence.ts';
 import { TAKES_FENCE_BEGIN } from '../takes-fence.ts';
 import { readJournalLimits } from './limits.ts';
 import { withCoordinatedWrite } from './context.ts';
-import { maintenanceAttribution } from './attribution.ts';
+import { maintenanceAttribution, suppliedTrustMarkerView } from './attribution.ts';
 import { readConnectorV2Cutoff } from './connector-checkpoint-migration.ts';
 import { declarePersistenceProtocol } from './protocol.ts';
 import { intentCarriesPurgedContent } from './purged-intent.ts';
@@ -59,6 +60,7 @@ import { prepareFactsBackstop, type FactsBackstopStatus } from './effect-facts.t
 import { CONNECTOR_FACTS_PAGE_LIMIT } from '../connectors/api-source.ts';
 import type { GoogleSourceConfig } from '../google/types.ts';
 import { isTrustTier, minTrust } from '../trust/tier.ts';
+import { CONNECTOR_AUTHOR_PREFIX } from './content-author-schema.ts';
 
 interface ConnectorLease { handle: DbLockHandle; signal: AbortSignal; }
 type ConnectorIntentKind = 'connector_v2_import' | 'connector_v2_delete' | 'connector_v2_checkpoint' | 'connector_v2_google_receipts';
@@ -86,14 +88,33 @@ const SOURCE_SQL = 'SELECT incarnation,archived,local_path,config FROM sources W
  * nine times each; far from the database that was most of an item's cost. Admission and publication re-check them under
  * their locks.
  */
-const CALL_STABLE_READS = new Set([LEASE_SQL, SOURCE_SQL, WORKTREE_BINDING_SQL, LOCAL_WRITER_SQL, MIRROR_READ_ONLY_SQL, SLUG_ROOT_MODE_SQL]
+const CALL_STABLE_READS = new Set([LEASE_SQL, SOURCE_SQL, MIRROR_READ_ONLY_SQL, SLUG_ROOT_MODE_SQL]
   .map(sql => sql.replace(/\s+/g, ' ').trim()));
 const FORGET_CALL_READS = Symbol('forgetCallReads');
-/** `engine` for one connector call: each read in CALL_STABLE_READS is sent once for the call; every other statement goes through. */
+/**
+ * `engine` for one connector call: each read in CALL_STABLE_READS is sent once for the call, and so are the owner binding
+ * and the unlocked writer row, now typed members (`getWorktreeBinding`, `readLocalWriterRow`); every other statement
+ * goes through. A caller gets its own copy of each row.
+ */
 function callReads(engine: BrainEngine): BrainEngine {
   const reads = new Map<string, Promise<Record<string, unknown>[]>>();
+  const typed = new Map<string, Promise<unknown>>();
+  const once = <T>(id: string, read: () => Promise<T>): Promise<T> => {
+    let value = typed.get(id) as Promise<T> | undefined;
+    if (!value) { value = read(); typed.set(id, value); value.catch(() => typed.delete(id)); }
+    return value;
+  };
   return registerEngineView(new Proxy(engine, { get(target, key) {
-    if (key === FORGET_CALL_READS) return () => reads.clear();
+    if (key === FORGET_CALL_READS) return () => { reads.clear(); typed.clear(); };
+    if (key === 'readLocalWriterRow') {
+      const shared = sharedWriterRow(target, typed, once);
+      return (id: string, opts?: { lock?: boolean }) => shared(id, opts).then(row => row && structuredClone(row));
+    }
+    // The mirror read-only check reads the source row through the typed member; once per call, as its raw read was (CALL_STABLE_READS).
+    if (key === 'readSourceState') return (sourceId: string, opts?: { lock?: 'share' }) => opts?.lock === 'share' ? target.readSourceState(sourceId, opts)
+      : once(JSON.stringify(['readSourceState', sourceId]), () => target.readSourceState(sourceId)).then(row => row && structuredClone(row));
+    if (key === 'getWorktreeBinding') return (sourceId: string, hostId: string | null) =>
+      once(JSON.stringify(['getWorktreeBinding', sourceId, hostId]), () => target.getWorktreeBinding(sourceId, hostId)).then(row => row && structuredClone(row));
     if (key === 'executeRaw') return (sql: string, params?: unknown[], opts?: { signal?: AbortSignal }) => {
       const text = sql.replace(/\s+/g, ' ').trim();
       const stable = CALL_STABLE_READS.has(text) && !opts?.signal;
@@ -256,7 +277,7 @@ function connectorBindingRoot(engine: object, sourceId: string, source: Connecto
 
 /**
  * Fix wave 4: a page intent binds to the connector cursor, not to its item
- * holds or the checkpoint generation. A holds-only publication (the abort
+ * holds, the GitHub sweep ledger (#10578) or the checkpoint generation. A holds-only publication (the abort
  * path, a partial run) therefore neither invalidates accepted page writes nor
  * changes their request identity, so an ordinary rerun still replays the same
  * receipt. Checkpoint intents keep the full checkpoint.
@@ -270,7 +291,7 @@ function cursorOnly(checkpoint: unknown): unknown[] {
   return (Array.isArray(checkpoint) ? checkpoint : []).map(entry => {
     const state = (entry as { state?: unknown } | null)?.state ?? null;
     if (!state || typeof state !== 'object') return { state };
-    const { item_holds: _holds, ...cursor } = state as Record<string, unknown>;
+    const { item_holds: _holds, sweep_progress: _progress, ...cursor } = state as Record<string, unknown>;
     return { state: cursor };
   });
 }
@@ -738,6 +759,9 @@ export class ManagedConnectorSync {
   }
   async page(slug: string) {
     slug = slugifyPath(`${slug}.md`);
+    // An owner check reads the page this run's own outstanding write leaves, not the one before it: a contact whose
+    // write outlived its item wait still owns its path when a second contact resolves to the same one (#10450).
+    await this.awaitPagePending(slug);
     const reads = callReads(this.engine);
     await this.recover(slug, reads);
     const snapshot = await materializedSnapshot(this.engine, await this.engine.readPageSnapshot(slug, { sourceId: this.sourceId }));
@@ -862,7 +886,7 @@ export class ManagedConnectorSync {
     const found = new Map(rows.map(row => [row.id, row]));
     for (const [id, pending] of this.pendingRows) {
       const row = found.get(id);
-      if (!row || row.state === 'committed') { this.pendingRows.delete(id); continue; }
+      if (!row || row.state === 'committed') { if (row?.state === 'committed' && row.outcome?.noop !== true && pending.counted !== 'deleted') recordF6SyncCommitted(row.slug, { pageId: row.page_id ?? null, revision: typeof row.outcome?.revision === 'string' && row.outcome.revision ? row.outcome.revision : null }); this.pendingRows.delete(id); continue; }
       if (isTerminal(row)) {
         this.pendingRows.delete(id);
         if (!purgedRefusal(row)) { this.failedPending.push(pending.entry); this.failedIds.add(id); }
@@ -1090,7 +1114,9 @@ export class ManagedConnectorSync {
         if (this.binding || prepared.noop !== true) return false;
       } else {
         const databaseOnly = !this.binding || !prepared.file && await strictPrivateImport(reads, this.sourceId, intent.content ?? '', sourcePath ?? `${slug}.md`, snapshot);
-        const verdict = await inspectUnchanged(reads, { prepared, snapshot, sourcePath, databaseOnly });
+        // #10559: like working-tree sync (#5751), a pending contextual-mode stamp is waived: a no-op publication never
+        // stamps it, so admitting it wrote a receipt for the same unchanged page on every sweep that re-fetched it.
+        const verdict = await inspectUnchanged(reads, { prepared, snapshot, sourcePath, databaseOnly, waive: ['contextual_mode'] });
         if (verdict.admitReason) return false;
       }
       await prepared.validate?.(reads);
@@ -1272,7 +1298,9 @@ export class ManagedConnectorSync {
       writeResponse(row);
       this.receipts.push(row.id);
       if (row.outcome?.noop !== true) {
-        if (kind === 'connector_v2_delete') this.counts.deleted++; else if (row.outcome?.status === 'created') this.counts.created++; else this.counts.updated++;
+        if (kind === 'connector_v2_delete') this.counts.deleted++;
+        else { if (row.outcome?.status === 'created') this.counts.created++; else this.counts.updated++;
+          recordF6SyncCommitted(slug, { pageId: row.page_id ?? null, revision: typeof row.outcome?.revision === 'string' && row.outcome.revision ? row.outcome.revision : null }); }
       }
       return { row, pending: false, created: row.outcome?.status === 'created' };
     }
@@ -1393,7 +1421,7 @@ export async function prepareConnectorMutation(engine: BrainEngine, row: WriteRe
   let prepared: PreparedContentImport | undefined;
   const tier = 'external_untrusted';
   const result = await importFromContent(engine, row.slug, content, { sourceId: row.source_id, sourcePath: p.sourcePath,
-    filename: basename(p.sourcePath).replace(/\.mdx?$/i, ''), noEmbed: true, allowEmptyOverwrite: true, activePack,
+    filename: basename(p.sourcePath).replace(/\.mdx?$/i, ''), noEmbed: true, allowEmptyOverwrite: true, activePack, content_author: `${CONNECTOR_AUTHOR_PREFIX}${p.connector}`,
     // #5575 A3: connector free text (mail bodies, invite descriptions, issue text) is external and gated.
     writeGate: { tier, origin: { channel: `connector:${p.connector}`, connector: String(p.connector), source_uri: p.sourcePath }, requestId: row.id },
     prepareFrontmatter: page => {
@@ -1415,6 +1443,9 @@ export async function prepareConnectorMutation(engine: BrainEngine, row: WriteRe
     : await prepareFactsBackstop(engine, row, ready.parsedPage, snapshot).catch((): FactsBackstopStatus => ({ skipped: 'backstop_error' }));
   const tags = [...new Set([...(snapshot?.tags ?? []), ...ready.parsedPage.tags])].sort();
   const page: Page = { ...(snapshot?.page ?? { id: 0, slug: row.slug, source_id: row.source_id, created_at: new Date(row.created_at), updated_at: new Date(row.created_at) }), ...ready.parsedPage };
+  // #10629: a no-op never rewrites the file, so its target keeps the stored marker (or its absence, on a page imported
+  // before #9676), not the one this import stamped; otherwise the no-op check admits it as canonical_file_differs every sweep.
+  if (ready.noop && snapshot) page.frontmatter = suppliedTrustMarkerView(page.frontmatter, snapshot.page.frontmatter.trust_tier);
   const strictPrivate = await strictPrivateFile(engine, row, p.content, p.sourcePath, snapshot);
   const target = strictPrivate ? strictPrivate.file
     : await connectorFileTarget(engine, row, snapshot, serializePageToMarkdown(page, tags), p.sourcePath, p.canonicalRoot);
