@@ -180,6 +180,15 @@ export function parseBodyRequest(ctx: Pick<OperationContext, 'remote' | 'transpo
     if (contentOnly) ignored.push('content_only');
   } else if (typeof body === 'string') {
     mode = body as BodyMode;
+    // [2026-12-03][fix] JTT: include_content / content_only と body: 'auto' の同時指定は、拒否せず全文で返す。
+    // 背景: AI クライアントが既定値の body: 'auto' を明示したまま include_content を付け、毎回 get_page が
+    //   エラー→頼み直しになっていた（30日で 53 回・伸太郎さん 2026-12-03 依頼）。'auto' は「任せる」の意味なので
+    //   全文の要求と矛盾しない。'outline' や 'window' など明示の別形式は従来どおり拒否する（意図が食い違うため）。
+    // 対応: 'auto' のときだけ mode を 'full' にし、body を ignored として返す。
+    if ((includeContent || contentOnly) && mode === 'auto') {
+      mode = 'full';
+      ignored.push('body');
+    }
     if ((includeContent || contentOnly) && mode !== 'full') {
       throw bad('body', `get_page: include_content and content_only return the whole page; they cannot be combined with body: '${mode}'.`, { slug: 'notes/acme-example-log', body: 'full', include_content: true });
     }
