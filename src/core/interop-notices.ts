@@ -63,7 +63,7 @@ export const DEGRADED_STAGE_GUIDANCE: Readonly<Record<RecallStage, StageGuidance
   saved_facts_withheld: { why: 'saved facts could not be checked for third-party text to quote, so they were withheld; the page results are complete', fix: 'doctor' },
   fact_observed_date_unavailable: { why: 'when saved facts were said could not be read, so their date headers show observed unknown; that is not evidence the date is unknown', fix: 'doctor' },
   contested_unavailable: { why: 'whether saved facts are disputed by another saved fact could not be checked, so no fact row carries a contested label; that is not evidence none is disputed', fix: 'doctor' },
-  facts_history_unavailable: { why: 'the saved values a history question asks about (every job title, employer or city of the named person or company) could not be read, so the facts block may be missing some; that is not evidence the brain has none', fix: 'doctor' },
+  facts_history_unavailable: { why: 'the saved values or dated facts a history question asks about for the named entity could not be read, so the facts block may be missing some; that is not evidence the brain has none', fix: 'doctor' },
   deadline: { why: 'the pack hit its time limit and is partial', fix: null },
   server_budget: { why: 'the server ran out of time budget for this pack', fix: null },
   no_query_terms: { why: 'the question has no searchable words and semantic search did not run, so no saved fact could be ranked against it', fix: 'embeddings' },
@@ -355,6 +355,31 @@ export function privateFactNotice(factId?: string | number): Notice {
     code: 'private_fact_not_pushed',
     kind: 'info',
     why: `This fact is private: only local CLI recall reads it. Session hooks push world-visible facts only, so it will not reach a new agent session, and MCP agents cannot recall it. If the user wants their agents to know it without looking it up, ask them before saving it again with visibility world${forget}.`,
+  };
+}
+
+/**
+ * Lane 3 P1: on a brain with no person members an unbound remote credential speaks for the owner, so its profile
+ * writes land on the owner's profile, but it reads world facts only. A private profile fact (allergies by default) is
+ * then saved and never read back: remember says so once per session (no count), and context_pack {profile: true}
+ * names how many of the owner's private profile rows it left out. Private facts stay private; the fix binds the
+ * credential to the owner.
+ */
+export function profilePrivateHiddenNotice(hidden?: number): Notice {
+  const what = hidden === undefined
+    ? 'This private profile fact is saved on the owner\'s profile, but this credential cannot read it back'
+    : `${hidden} private profile fact${hidden === 1 ? ' is' : 's are'} on the owner's profile and left out of this read`;
+  return {
+    code: 'profile_private_hidden',
+    kind: 'info',
+    ...(hidden === undefined ? { dedupe_key: 'remember' } : {}),
+    why: `${what}: the credential is not bound to the brain owner, so it reads world-visible facts only (allergy facts are private by default). A missing allergy or constraint in its profile does not mean there is none. Tell the user; the owner lets this credential read them by naming an owner member and binding the credential to it.`,
+    fix: {
+      argv: ['gbrain', 'access', 'owner', 'set', '<member>'],
+      inputs: [{ name: 'member', how: 'The brain owner\'s enabled member id; on a brain with no members, add one first with gbrain access member add <id>. Then bind this credential: gbrain auth rescope --token <name> --member <member>.' }],
+      consent: [], actor: 'host_admin', requires_exclusive: false, docs: 'docs/guides/profile.md#who-a-profile-belongs-to',
+      why: 'Names the brain owner; a credential bound to that member then reads the owner\'s private profile facts.',
+    },
   };
 }
 

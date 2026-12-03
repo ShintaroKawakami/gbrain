@@ -35,7 +35,8 @@ function evaluate(expression: string, context: Context): unknown {
     github: { event_name: context.event, repository: 'acme-example/gbrain',
       event: { action: context.action, label: { name: context.label }, pull_request: context.pr ?? {} } },
     inputs: context.inputs ?? {},
-    needs: { changes: { outputs, result: context.changes ?? 'success' }, 'prepare-e2e': { outputs }, 'dynamic-ci': { outputs: context.verdicts ?? {} } },
+    needs: { changes: { outputs, result: context.changes ?? 'success' }, 'prepare-e2e': { outputs }, 'dynamic-ci': { outputs: context.verdicts ?? {} },
+      'macos-scope': { result: context.event === 'workflow_dispatch' ? 'success' : 'skipped', outputs: { macos: context.event === 'workflow_dispatch' ? 'run' : '' } } },
   }, { timeout: 100 });
 }
 const template = (value: string, context: Context) => value.replace(/\$\{\{(.*?)\}\}/g, (_, expression) => String(evaluate(expression.trim(), context)));
@@ -173,7 +174,7 @@ describe('full CI on pull requests', () => {
     }
   });
 
-  test('tree.json lists the executed test files only from a complete manifest of the same run, attempt and commit', () => {
+  test('tree.json lists the executed test files only from a complete manifest of the same run and commit, from this attempt or an earlier one', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gbrain-full-suite-files-'));
     try {
       const git = (...args: string[]) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: dir, encoding: 'utf8' });
@@ -193,20 +194,33 @@ describe('full CI on pull requests', () => {
         ],
         failures: [], ...over,
       });
-      const record = (doc: unknown) => {
+      const record = (doc: unknown, receipts = 'success') => {
         const path = join(dir, 'ci-manifest.json');
         if (doc === undefined) rmSync(path, { force: true }); else writeFileSync(path, JSON.stringify(doc));
         const out = join(dir, 'out');
         const result = bash(`bash ${join(root, 'scripts/ci-full-suite-tree.sh')}`,
-          { ARTIFACT_DIR: out, RUN_ID: '42', RUN_ATTEMPT: '2', WORKFLOW: 'Test', EVENT: 'workflow_dispatch', MANIFEST: path, GITHUB_STEP_SUMMARY: join(dir, 'summary.md') }, dir);
+          { ARTIFACT_DIR: out, RUN_ID: '42', RUN_ATTEMPT: '2', WORKFLOW: 'Test', EVENT: 'workflow_dispatch', MANIFEST: path, EXECUTED_RECEIPTS: receipts, GITHUB_STEP_SUMMARY: join(dir, 'summary.md') }, dir);
         expect(result.status, result.stderr).toBe(0);
         return { tree: JSON.parse(readFileSync(join(out, 'tree.json'), 'utf8')), stdout: result.stdout };
       };
       const base = { tree: git('rev-parse', 'HEAD^{tree}').stdout.trim(), sha, workflow: 'Test', event: 'workflow_dispatch', run_id: 42, run_attempt: 2, profile: 'full' };
       expect(record(manifest()).tree).toEqual({ ...base, files: ['test/a.test.ts', 'test/b.test.ts', 'test/e2e/c.test.ts'], tests: 8 });
+      const earlier = record(manifest({ run_attempt: 1 }));
+      expect(earlier.stdout).not.toContain('::warning::');
+      expect(earlier.tree).toEqual({ ...base, files: ['test/a.test.ts', 'test/b.test.ts', 'test/e2e/c.test.ts'], tests: 8 });
+      for (const receipts of ['failure', 'cancelled', '']) {
+        const stale = record(manifest({ run_attempt: 1 }), receipts);
+        expect(stale.tree).toEqual(base);
+        expect(stale.stdout).toContain(`ci-manifest.json is from attempt 1 and executed-receipts did not succeed (result ${receipts || 'unknown'}), so it may have run again by attempt 2 without replacing it`);
+      }
+      expect(record(manifest(), 'failure').tree.files).toEqual(['test/a.test.ts', 'test/b.test.ts', 'test/e2e/c.test.ts']);
       for (const [doc, why] of [
         [undefined, 'no ci-manifest.json from this run'],
-        [manifest({ run_attempt: 1 }), 'belongs to run 42 attempt 1, not run 42 attempt 2 (re-run the whole workflow, not only its failed jobs)'],
+        [manifest({ run_attempt: 3 }), 'belongs to run 42 attempt 3, newer than this attempt 2'],
+        [manifest({ run_attempt: null }), 'has run_attempt null, not an attempt number'],
+        [manifest({ run_attempt: 1, sha: 'f'.repeat(40) }), `belongs to commit ${'f'.repeat(40)}`],
+        [manifest({ run_attempt: 1, complete: false, problems: ['unit shard 3 has no receipt'] }), 'is incomplete: unit shard 3 has no receipt'],
+        [manifest({ run_attempt: 1, failures: [{ file: 'test/a.test.ts', lane: 'unit', name: 'a1' }] }), 'lists 1 failing test(s)'],
         [manifest({ run_id: 41 }), 'belongs to run 41 attempt 2'],
         [manifest({ sha: 'f'.repeat(40) }), `belongs to commit ${'f'.repeat(40)}`],
         [manifest({ complete: false, problems: ['unit shard 3 has no receipt'] }), 'is incomplete: unit shard 3 has no receipt'],
@@ -230,6 +244,10 @@ describe('full CI on pull requests', () => {
       expect(steps[download]!['continue-on-error']).toBe(true);
       expect(download).toBeLessThan(steps.findIndex(s => s.name === 'Record the tested tree'));
       expect(step(w.jobs[job]!, 'Record the tested tree').env!.MANIFEST).toBe('${{ runner.temp }}/ci-manifest/ci-manifest.json');
+      expect(step(w.jobs[job]!, 'Record the tested tree').env!.EXECUTED_RECEIPTS).toBe('${{ needs.executed-receipts.result }}');
+      const writers = Object.entries(w.jobs).filter(([, j]) => (j.steps ?? []).some(s => s.uses?.startsWith('actions/upload-artifact@') && String(s.with?.name ?? '').startsWith('receipts-'))).map(([id]) => id);
+      expect(writers.length).toBeGreaterThan(0);
+      expect(writers.filter(id => !w.jobs['executed-receipts']!.needs!.includes(id))).toEqual([]);
       const ledger = w.jobs['executed-receipts']!.steps!.find(s => s.run?.includes('scripts/ci-manifest.ts'))!;
       expect(ledger.run).toContain('--out "$RUNNER_TEMP/ci-manifest.json"');
     }
@@ -265,7 +283,7 @@ describe('full CI on pull requests', () => {
   describe('full-ci label lifetime', () => {
     const job = dispatcher.jobs.dispatch!;
     const own = { head: { repo: { full_name: 'acme-example/gbrain' } } };
-    const dispatch = (opts: { refuse?: string; moved?: boolean; removal?: number } = {}) => {
+    const dispatch = (opts: { refuse?: string; moved?: boolean; removal?: number; macos?: boolean; macosError?: string } = {}) => {
       const dir = mkdtempSync(join(tmpdir(), 'gbrain-full-ci-'));
       try {
         const log = join(dir, 'gh.log');
@@ -274,11 +292,12 @@ describe('full CI on pull requests', () => {
           `echo "$*" >> ${log}`,
           `if [ "$1 $2" = "api repos/acme-example/gbrain/commits/heads/feature" ]; then echo ${opts.moved ? 'b'.repeat(40) : 'a'.repeat(40)}; exit 0; fi`,
           `if [ "$1 $2 $3" = "workflow run ${opts.refuse ?? 'none'}" ]; then echo "HTTP 422: refused" >&2; exit 1; fi`,
+          ...(opts.macosError ? [`if [ "$*" = "workflow run test.yml -R acme-example/gbrain --ref feature -f macos=true" ]; then echo '${opts.macosError}' >&2; exit 1; fi`] : []),
           ...(opts.removal ? [`if [ "$1 $2 $3" = "api -X DELETE" ]; then echo "gh: refused (HTTP ${opts.removal})" >&2; exit 1; fi`] : []),
           'exit 0',
         ].join('\n'), { mode: 0o755 });
         const result = spawnSync('bash', ['--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', job.steps![0]!.run!], { encoding: 'utf8', env: {
-          PATH: `${dir}:${process.env.PATH}`, GH_TOKEN: 'x', REPO: 'acme-example/gbrain', BRANCH: 'feature', HEAD_SHA: 'a'.repeat(40), PR: '42',
+          PATH: `${dir}:${process.env.PATH}`, GH_TOKEN: 'x', REPO: 'acme-example/gbrain', BRANCH: 'feature', HEAD_SHA: 'a'.repeat(40), PR: '42', MACOS: opts.macos ? 'true' : 'false',
           GITHUB_STEP_SUMMARY: join(dir, 'summary.md') } });
         return { status: result.status, calls: readFileSync(log, 'utf8').trim().split('\n') };
       } finally {
@@ -304,6 +323,18 @@ describe('full CI on pull requests', () => {
       expect(gone.status).toBe(0);
       expect(gone.calls).toContain(removal);
       expect(dispatch({ removal: 403 }).status).not.toBe(0);
+    });
+
+    test('the macos-validation label dispatches Test with macos=true; an older head without the input falls back, any other error fails', () => {
+      const test = 'workflow run test.yml -R acme-example/gbrain --ref feature';
+      const e2e = 'workflow run e2e.yml -R acme-example/gbrain --ref feature';
+      expect(dispatch({ macos: true }).calls.slice(1)).toEqual([`${test} -f macos=true`, e2e, removal]);
+      const old = dispatch({ macos: true, macosError: 'could not create workflow dispatch event: HTTP 422: Unexpected inputs provided: ["macos"]' });
+      expect(old.status).toBe(0);
+      expect(old.calls.slice(1)).toEqual([`${test} -f macos=true`, test, e2e, removal]);
+      const flaky = dispatch({ macos: true, macosError: 'HTTP 502: Bad Gateway' });
+      expect(flaky.status).not.toBe(0);
+      expect(flaky.calls.slice(1)).toEqual([`${test} -f macos=true`]);
     });
 
     test('a head that moved after the event dispatches nothing and keeps the label for the push that moved it', () => {

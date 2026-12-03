@@ -167,6 +167,8 @@ export async function produceEntitylessFactProposals(
 
     for (const row of rows) {
       const fact = normalizeRawFact(row);
+      // The scan SQL only returns dated facts (valid_from<=now()); never invent a date for an undated one.
+      if (fact.valid_from === null) continue;
       byVisibility[fact.visibility].push(fact);
     }
     if (rows.length < ENTITYLESS_PROPOSAL_MAX_FACTS) break;
@@ -175,7 +177,7 @@ export async function produceEntitylessFactProposals(
   for (const visibility of ['world', 'private'] as const) {
     const group = byVisibility[visibility];
     if (group.length < 2) continue;
-    const oldest = group.reduce((min, fact) => Math.min(min, fact.valid_from.getTime()), Number.POSITIVE_INFINITY);
+    const oldest = group.reduce((min, fact) => Math.min(min, eventTime(fact)), Number.POSITIVE_INFINITY);
     if (now - oldest < MIN_OLDEST_AGE_MS) continue;
 
     for (const cluster of clusterEntitylessFacts(group)) {
@@ -186,7 +188,7 @@ export async function produceEntitylessFactProposals(
         clusters += 1;
         const best = [...evidenceGroup].sort((a, b) => b.confidence - a.confidence || a.id - b.id)[0]!;
         const weight = clamp01(evidenceGroup.reduce((sum, fact) => sum + fact.confidence, 0) / evidenceGroup.length);
-        const since = new Date(Math.min(...evidenceGroup.map(fact => fact.valid_from.getTime()))).toISOString().split('T')[0]!;
+        const since = new Date(Math.min(...evidenceGroup.map(fact => datedFrom(fact).getTime()))).toISOString().split('T')[0]!;
         const evidence: EntitylessProposalEvidenceV1 = {
           version: 1,
           reason: 'subject_unknown',
@@ -361,7 +363,7 @@ function snapshotFact(fact: FactRow & { source_markdown_slug?: string | null; ro
     visibility: fact.visibility,
     notability: fact.notability,
     context: fact.context,
-    valid_from: fact.valid_from.toISOString(),
+    valid_from: datedFrom(fact).toISOString(),
     valid_until: fact.valid_until?.toISOString() ?? null,
     expired_at: fact.expired_at?.toISOString() ?? null,
     superseded_by: fact.superseded_by,
@@ -383,8 +385,19 @@ function snapshotFact(fact: FactRow & { source_markdown_slug?: string | null; ro
   };
 }
 
+/** Event time for ordering: COALESCE(valid_from, created_at), so dateless facts keep their order without an invented date. */
+function eventTime(fact: Pick<FactRow, 'valid_from' | 'created_at'>): number {
+  return (fact.valid_from ?? fact.created_at).getTime();
+}
+
+/** Evidence groups only hold dated facts (the scan filters undated ones out); fail loudly rather than invent a date. */
+function datedFrom(fact: Pick<FactRow, 'id' | 'valid_from'>): Date {
+  if (fact.valid_from === null) throw new Error(`entityless proposal: fact ${fact.id} has no valid_from`);
+  return fact.valid_from;
+}
+
 function clusterEntitylessFacts(facts: FactRow[], threshold = CLUSTER_THRESHOLD): FactRow[][] {
-  const sorted = [...facts].sort((a, b) => b.valid_from.getTime() - a.valid_from.getTime() || b.id - a.id);
+  const sorted = [...facts].sort((a, b) => eventTime(b) - eventTime(a) || b.id - a.id);
   const clusters: FactRow[][] = [];
   for (const fact of sorted) {
     if (!fact.embedding || !fact.embedding_model || fact.embedded_text_hash !== createHash('md5').update(fact.fact).digest('hex')) {
