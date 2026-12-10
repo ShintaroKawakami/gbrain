@@ -591,7 +591,7 @@
       "category_scores": {
         "brain": 100,
         "meta": 100,
-        "ops": 90,
+        "ops": 95,
         "skill": 95
       },
       "checks": [
@@ -808,39 +808,10 @@
         {
           "category": "ops",
           "elapsed_ms": "<volatile>",
-          "fix": {
-            "actor": "agent",
-            "argv": [
-              "gbrain",
-              "upgrade",
-              "--restart-only",
-              "--dry-run",
-              "--json",
-              "--brain",
-              "host"
-            ],
-            "command": "gbrain upgrade --restart-only --dry-run --json --brain host",
-            "consent": [],
-            "docs": "https://github.com/garrytan/gbrain/blob/master/docs/guides/upgrades-auto-update.md#restart",
-            "next": "run",
-            "requires_exclusive": false,
-            "verify": {
-              "argv": [
-                "gbrain",
-                "doctor",
-                "--only",
-                "self_upgrade_health",
-                "--json",
-                "--brain",
-                "host"
-              ]
-            },
-            "why": "Read-only: lists every gbrain process on this host with the restart each one needs and the steps the upgrade cannot take."
-          },
-          "message": "gbrain upgrade refuses on this host: worker pid 1142 (build not recorded) runs from another gbrain install, which this upgrade does not change, so a restart brings it back on the old build: move the install at /Users/shintaro/mcp-servers/gbrain-mcp (v0.60.772.0) to the release being installed: for a git clone, `git -C /Users/shintaro/mcp-servers/gbrain-mcp fetch --tags origin && git -C /Users/shintaro/mcp-servers/gbrain-mcp checkout vpending && bun install --cwd /Users/shintaro/mcp-servers/gbrain-mcp`; otherwise start this process from the upgraded install instead; then run the upgrade again. serve pid 92570 (build not recorded) runs from another gbrain install, which this upgrade does not change, so a restart brings it back on the old build: move the install at /Users/shintaro/mcp-servers/gbrain-mcp (v0.60.772.0) to the release being installed: for a git clone, `git -C /Users/shintaro/mcp-servers/gbrain-mcp fetch --tags origin && git -C /Users/shintaro/mcp-servers/gbrain-mcp checkout vpending && bun install --cwd /Users/shintaro/mcp-servers/gbrain-mcp`; otherwise start this process from the upgraded install instead; then run the upgrade again. (mode=notify).",
+          "message": "mode=notify",
           "name": "self_upgrade_health",
           "priority": "hygiene",
-          "status": "warn"
+          "status": "ok"
         },
         {
           "category": "ops",
@@ -1011,11 +982,11 @@
       "complete": true,
       "db_url_source": "config-file",
       "elapsed_ms": "<volatile>",
-      "health_score": 85,
+      "health_score": 90,
       "priority_counts": {
         "hygiene_failures": 0,
         "hygiene_unknown": 0,
-        "hygiene_warnings": 2,
+        "hygiene_warnings": 1,
         "p0_failures": 0,
         "p0_unknown": 1,
         "p0_warnings": 0
@@ -1053,47 +1024,14 @@
           },
           "fix": "Skipping DB checks (--fast mode, URL present from config-file)",
           "name": "connection",
+          "priority": "p0",
           "status": "warn",
           "tier": "root"
         },
         {
-          "action": {
-            "actor": "agent",
-            "argv": [
-              "gbrain",
-              "upgrade",
-              "--restart-only",
-              "--dry-run",
-              "--json",
-              "--brain",
-              "host"
-            ],
-            "command": "gbrain upgrade --restart-only --dry-run --json --brain host",
-            "consent": [],
-            "docs": "https://github.com/garrytan/gbrain/blob/master/docs/guides/upgrades-auto-update.md#restart",
-            "next": "run",
-            "requires_exclusive": false,
-            "verify": {
-              "argv": [
-                "gbrain",
-                "doctor",
-                "--only",
-                "self_upgrade_health",
-                "--json",
-                "--brain",
-                "host"
-              ]
-            },
-            "why": "Read-only: lists every gbrain process on this host with the restart each one needs and the steps the upgrade cannot take."
-          },
-          "fix": "gbrain upgrade refuses on this host: worker pid 1142 (build not recorded) runs from another gbrain install, which this upgrade does not change, so a restart brings it back on the old build: move the install at /Users/shintaro/mcp-servers/gbrain-mcp (v0.60.772.0) to the release being installed: for a git clone, `git -C /Users/shintaro/mcp-servers/gbrain-mcp fetch --tags origin && git -C /Users/shintaro/mcp-servers/gbrain-mcp checkout vpending && bun install --cwd /Users/shintaro/mcp-servers/gbrain-mcp`; otherwise start this process from the upgraded install instead; then run the upgrade again. serve pid 92570 (build not recorded) runs from another gbrain install, which this upgrade does not change, so a restart brings it back on the old build: move the install at /Users/shintaro/mcp-servers/gbrain-mcp (v0.60.772.0) to the release being installed: for a git clone, `git -C /Users/shintaro/mcp-servers/gbrain-mcp fetch --tags origin && git -C /Users/shintaro/mcp-servers/gbrain-mcp checkout vpending && bun install --cwd /Users/shintaro/mcp-servers/gbrain-mcp`; otherwise start this process from the upgraded install instead; then run the upgrade again. (mode=notify).",
-          "name": "self_upgrade_health",
-          "status": "warn",
-          "tier": "symptom"
-        },
-        {
           "fix": "65 new built-in skill(s) available that this workspace hasn't installed: academic-verify, archive-crawler, article-enrichment, ask-user, blog-ingest, book-mirror, brain-ingest-gate, brain-link-discipline, … +57 more. Add them with `gbrain skillpack sync`.",
           "name": "skill_currency",
+          "priority": "hygiene",
           "status": "warn",
           "tier": "symptom"
         }

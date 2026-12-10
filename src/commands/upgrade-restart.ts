@@ -390,6 +390,7 @@ export async function preflightHostRestart(opts: HostRestartOptions): Promise<bo
  * plan), from the process table alone (no database connection). Read-only; null when ps cannot run.
  */
 export async function upgradeRestartReadiness(): Promise<RestartPlan | null> {
+  if (process.env.GBRAIN_TEST_NO_HOST_PROCESSES === '1') return null;
   const { sources } = await hostSources(false);
   const processes = sources.processTable() === null ? null : await collectHostProcesses(sources);
   if (!processes) return null;

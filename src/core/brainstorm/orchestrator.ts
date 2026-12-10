@@ -36,6 +36,7 @@ import { chat as defaultChat, type ChatResult, type ChatOpts } from '../ai/gatew
 import { embedQueryWithPrefix } from '../search/query-prefix.ts';
 import { embeddingSendBlocked } from '../embedding-disabled.ts';
 import { hybridSearch, hybridSearchCached } from '../search/hybrid.ts';
+import { LITERAL_QUERY_OPERATORS } from '../search/query-operators.ts';
 import { INTERNAL_BREADTH_SEARCH_OPTS } from '../search/internal-breadth.ts';
 import { fetchFar, type CloseRef, type FarPage } from './domain-bank.ts';
 import { StructuredAgentError } from '../errors.ts';
@@ -78,8 +79,8 @@ import { ensureWellFormed } from '../text-safe.ts';
 
 import { BudgetExhausted, BudgetTracker, loadPricingOverrides } from '../budget/budget-tracker.ts';
 import { withBudgetTracker } from '../ai/gateway.ts';
-import { isInteractive } from '../interaction.ts';
-import { agentBlock } from '../agent-markers.ts';
+import { isHumanStderr, isInteractive } from '../interaction.ts';
+import { directiveBlock } from '../agent-markers.ts';
 import {
   computeRunId,
   loadCheckpoint,
@@ -352,12 +353,13 @@ export async function previewCostAndWait(opts: {
   if (opts.skip) return { aborted: false, estimate };
   if (!interactive) {
     // A4 "no silent flip": unattended runs keep proceeding, under the hard cap, and say so.
-    opts.stderrWrite(agentBlock({
+    const human = opts.interactive === undefined && isHumanStderr();
+    opts.stderrWrite(directiveBlock({
       why: `${opts.profile.label} runs unattended: about ${fmtUsd(estimate)} of model spend${opts.capUsd !== undefined ? `, hard-capped at ${fmtUsd(opts.capUsd)} (--max-usd)` : ''}.`,
       consent: 'paid',
       next: 'run',
-      if_no: 'Tell the user the spend is happening; lower it with --max-usd <usd>.',
-    }));
+      if_no: human ? 'Lower the spend cap with --max-usd <usd>.' : 'Tell the user the spend is happening; lower it with --max-usd <usd>.',
+    }, { human }));
     return { aborted: false, estimate };
   }
   opts.stderrWrite(`[${opts.profile.label}] Press Ctrl-C within 10s to abort, or wait to proceed...\n`);
@@ -734,6 +736,7 @@ async function _runBrainstormInner(
   // hybridSearch for close-set. Limit to profile.k_close. Source-scoped.
   let closeResults = await hybridSearch(engine, opts.question, {
     ...INTERNAL_BREADTH_SEARCH_OPTS,
+    ...LITERAL_QUERY_OPERATORS,
     limit: profile.k_close,
     sourceId: opts.sourceId,
     sourceIds: opts.sourceIds,

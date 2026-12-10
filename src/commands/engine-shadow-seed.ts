@@ -16,7 +16,7 @@ import { rethrowCapabilityRefusal } from '../core/engine-capability-refusal.ts';
 import { exitCodeForCode } from '../core/error-catalogue.ts';
 import type { RegistryCode } from '../core/error-registry.ts';
 import type { RustEngineAddonLoad } from '../core/rust-engine/addon-loader.ts';
-import { quoteIdent } from '../core/persistence/graduation-digest.ts';
+import { digestQuery, quoteIdent } from '../core/persistence/graduation-digest.ts';
 import { LIFECYCLE_BUSY_FIX, lifecycleBusyMessage, takeLifecycleLock } from '../shadow/lifecycle-lock.ts';
 import { readManagedStorage, storageLine } from '../shadow/managed-gate.ts';
 import {
@@ -27,6 +27,7 @@ import {
   partialSeedStatus, PGLITE_NO_CAP_WARNING, PGLITE_WARN_ROWS, runPieceSeed, SEED_IMPORT_CALL_ROWS, SEED_PIECE_DEADLINE_MS, SEED_PIECE_MAX_BYTES,
   SeedStop, type PieceSeedRecord, type PieceTarget,
 } from '../shadow/seed-pieces.ts';
+import { probeSeedFingerprintContext } from '../shadow/seed-fingerprint-context.ts';
 import { SeedReadsLimitedError } from '../shadow/seed-reads.ts';
 import { readSeedIncomplete, readSeedProgress, removeSeedIncomplete, removeSeedProgress, seedIncompletePath, seedPartialView, seedProgressPath, writeSeedIncomplete } from '../shadow/seed-progress.ts';
 import { DEFAULT_SEED_BUDGET_MS, MAX_SEED_BATCH_ROWS, parseSeedBudgetMs, readSeedRecord, SEED_BUDGET_ENV, seedRecordEntryExists, seedRecordPath } from '../shadow/seed.ts';
@@ -38,7 +39,14 @@ export type SeedStore = PieceTarget & { close(): Promise<void> };
 export interface SeedCommandDeps {
   openPrimary: () => Promise<BrainEngine>;
   loadAddon: () => Promise<RustEngineAddonLoad>;
-  openStore: (addon: object, storePath: string) => Promise<SeedStore>;
+  /** Opens the Rust store at `storePath`; the seed itself passes `keepSeedFormat` (see `OpenRustStoreOptions`). */
+  openStore: (addon: object, storePath: string, options?: { keepSeedFormat?: boolean }) => Promise<SeedStore>;
+  /**
+   * The retire-only exclusive open `--reseed` and `--restart` take before they move or delete the store (`holdStoreToRetire`):
+   * it runs no upgrade or seed check, so a store every normal open refuses (`shadow_reseed_required`) can still be retired under
+   * its own lock. Default: `openStore` when a test replaced it, else the addon's retire hold.
+   */
+  holdToRetire?: (addon: object, storePath: string) => Promise<{ close(): Promise<void> }>;
   out: (line: string) => void;
   err: (line: string) => void;
   now: () => Date;
@@ -374,17 +382,35 @@ class SeedRun {
     if (check.skipped) this.warn(`${SKIP_DISK_CHECK_FLAG}: the disk check was skipped on request; the 1 GiB floor between pieces still applies`);
     if (this.a.reseed && !(await this.retireFinished(load.addon, seedRecordEntryExists(this.brain.dir) ? null : this.interruptedRetirement()))) return this.refuse('reseed_refused', 'Read the message, fix what it names, then run gbrain engine shadow seed --reseed --yes again.');
     if (this.a.restart) {
-      if (!(await clearPartialStore(this.brain.dir, load.addon, this.deps.openStore, l => this.err(l)))) return this.refuse('restart_refused', 'Read the message, fix what it names, then run gbrain engine shadow seed --restart again.');
+      if (!(await clearPartialStore(this.brain.dir, load.addon, retireHoldOf(this.deps), l => this.err(l)))) return this.refuse('restart_refused', 'Read the message, fix what it names, then run gbrain engine shadow seed --restart again.');
       removeSeedProgress(this.brain.dir);
       removeSeedIncomplete(this.brain.dir);
     }
     let store: SeedStore;
     try {
-      store = await this.deps.openStore(load.addon, this.storePath);
+      // A partial store of the build that started the seed stays at its format number until this seed has checked that
+      // it may resume it and writes its first row; a build that refuses the resume leaves a store that build still opens.
+      // The store refuses this open, writing no record, when an older build wrote it (`format_upgrade_refused`): the usual
+      // open would upgrade it first, and the older build would then refuse its own partial seed. A record file a
+      // crash left open gets redb's own recovery first, which rewrites pages but no record.
+      store = await this.deps.openStore(load.addon, this.storePath, { keepSeedFormat: true });
     } catch (e) {
       if ((e as { code?: unknown }).code === 'rust_store_locked') {
         this.err('engine shadow: stop shadow mode first (gbrain engine shadow stop, then wait 30 seconds): another process holds the Rust store. Nothing was written.');
         return this.refuse('shadow_running', 'Run gbrain engine shadow stop, wait 30 seconds, then run the seed again.');
+      }
+      if ((e as { code?: unknown }).code === 'shadow_reseed_required') {
+        return this.stopFailure(new SeedStop('seed_progress_mismatch',
+          'the partial Rust store has no verified fingerprint context, so this build did not resume it and wrote no record to it',
+          'Ask the owner, then run gbrain engine shadow seed --restart: it deletes only this partial copy under the store\'s own lock (nothing in the brain changes) and the seed starts again.',
+          {}, 'fingerprint_context_missing'));
+      }
+      if ((e as { code?: unknown }).code === 'format_upgrade_refused') {
+        const formats = refusedFormats(e);
+        return this.stopFailure(new SeedStop('seed_progress_mismatch',
+          `the partial Rust store was written by an older gbrain build${formats ? ` (store format ${formats.store_format}; this build writes ${formats.build_format})` : ''}, so this build did not resume it and wrote no record to it`,
+          'Resume with the same release that started the seed, or ask the owner whether to start over with gbrain engine shadow seed --restart (it deletes only the partial store; nothing in the brain changes).',
+          formats ?? {}, 'incompatible_build'));
       }
       throw e;
     }
@@ -554,6 +580,13 @@ class SeedRun {
     try {
       const load = await this.deps.loadAddon();
       if (!load.ok) return { ok: false, kind: 'addon', code: `${load.code}: ${load.reason}` };
+      // A primary whose fingerprint semantics no store reads is refused here, before a reseed stops shadow mode or moves the store.
+      try {
+        await probeSeedFingerprintContext(digestQuery(primary), { table: true });
+      } catch (e) {
+        if ((e as { code?: unknown } | null)?.code === 'shadow_seed_fingerprint_context') return { ok: false, kind: 'fingerprint', code: String((e as Error).message) };
+        throw e;
+      }
       return { ok: true, estimate: (await this.estimate(primary, load.addon)).estimate };
     } catch (e) {
       return { ok: false, kind: 'sizing', code: shortCode(e, 'sizing_failed') };
@@ -590,9 +623,9 @@ class SeedRun {
         this.err('engine shadow: --reseed moved nothing: the Rust store path is a symbolic link. Move the link aside yourself, then run --reseed --yes again.');
         return false;
       }
-      let probe: SeedStore;
+      let probe: { close(): Promise<void> };
       try {
-        probe = await this.deps.openStore(addon, this.storePath);
+        probe = await retireHoldOf(this.deps)(addon, this.storePath);
       } catch (e) {
         const code = (e as { code?: unknown } | null)?.code;
         this.err(code === 'rust_store_locked'
@@ -624,6 +657,11 @@ class SeedRun {
     this.err(`engine shadow: --reseed moved the finished store, seed.json and any progress file or marker left beside them to ${to}/ and deleted nothing. To free that space later: ${shellQuote(['rm', '-r', to])}`);
     return true;
   }
+}
+
+/** The open `--reseed` and `--restart` hold while they retire the store (`SeedCommandDeps.holdToRetire`). */
+export function retireHoldOf(deps: Pick<SeedCommandDeps, 'holdToRetire' | 'openStore'>): (addon: object, storePath: string) => Promise<{ close(): Promise<void> }> {
+  return deps.holdToRetire ?? ((addon, storePath) => deps.openStore(addon, storePath));
 }
 
 /** The addon refusal by reason, never the loader's text (it can carry an override path or a loader message). */
@@ -711,6 +749,16 @@ export async function sizeFreshSeed(brain: Brain, deps: SeedCommandDeps): Promis
 
 export async function runSeedCommand(brain: Brain, a: SeedArgs, deps: SeedCommandDeps): Promise<number> {
   return new SeedRun(brain, a, deps).run();
+}
+
+/**
+ * The two format numbers a `format_upgrade_refused` names, for the JSON refusal: the store's records and this build's
+ * native number. The store error carries only a code and a message, so they are read from the message the store writes
+ * (`refuse_kept_upgrade` in rust/crates/gbrain-store/src/lib.rs); null when it does not name them.
+ */
+function refusedFormats(error: unknown): { store_format: number; build_format: number } | null {
+  const match = /store is at format (\d+)\b[\s\S]*?\bto format (\d+)\b/.exec(String((error as { message?: unknown })?.message ?? ''));
+  return match ? { store_format: Number(match[1]), build_format: Number(match[2]) } : null;
 }
 
 /**

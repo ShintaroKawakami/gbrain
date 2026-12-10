@@ -12,10 +12,10 @@
  */
 import type { PageReadPolicy, PageReadScope } from '../../types.ts';
 import { validateSlug, warnOncePerProcess } from '../../utils.ts';
-import { storeErrorCode } from '../store-errors.ts';
+import { isAbortedTransaction, storeErrorCode } from '../store-errors.ts';
 import type { StoreBrain } from '../store.ts';
 import { refuseMember, storeCall, takeOptions, type StoreMember } from './common.ts';
-import { storePagePolicy } from './private-provenance.ts';
+import { refuseUnmodelledLineage, storePagePolicy } from './private-provenance.ts';
 
 type AliasRef = { slug: string; source_id: string };
 type SlugAliasMatch = { canonical_slug: string; source_id: string; matches: number };
@@ -46,10 +46,11 @@ export const updateSlug: StoreMember<[oldSlug: string, newSlug: string, opts?: {
   const o = takeOptions('updateSlug', opts, ['sourceId']);
   const sourceId = o.sourceId as string | undefined;
   // A segmented page is refused (the store answers `invalid_state` before it writes): the SQL engines version it as a
-  // reference to its live body generation before the move, which the Rust store does not keep (see createVersion).
+  // reference to its live body generation before the move, which the Rust store does not keep (see createVersion). A
+  // transaction left rollback-only rejects with its own `invalid_state`, which passes through.
   return storeCall({ member: 'updateSlug', slug: oldSlug, sourceId }, () => brain.updateSlug(oldSlug, slug, sourceId ?? null)
     .catch((error: unknown) => {
-      if (storeErrorCode(error) === 'invalid_state') refuseMember('updateSlug', 'a segmented page');
+      if (storeErrorCode(error) === 'invalid_state' && !isAbortedTransaction(error)) refuseMember('updateSlug', 'a segmented page');
       throw error;
     }));
 };
@@ -99,8 +100,12 @@ export const aliasCanonicalRefs: StoreMember<[refs: AliasRef[], policy?: PageRea
     if (refs.length === 0) return [];
     if (policy?.minTrust) refuseMember('aliasCanonicalRefs', 'option minTrust');
     if (policy?.suppressFlagged) refuseMember('aliasCanonicalRefs', 'option suppressFlagged');
+    if (Array.isArray(policy?.sourceIds) && policy.sourceIds.length === 0) {
+      refuseMember('aliasCanonicalRefs', 'an explicit empty sourceIds scope: the store cannot represent it without widening to sourceId or every source', 'empty_source_scope');
+    }
     const sourceIds = policy?.sourceIds?.length ? [...policy.sourceIds] : policy?.sourceId ? [policy.sourceId] : null;
     const excludePrivate = storePagePolicy('aliasCanonicalRefs', policy?.excludePrivate);
+    await refuseUnmodelledLineage(brain, 'aliasCanonicalRefs', excludePrivate);
     return storeCall({ member: 'aliasCanonicalRefs' }, () => brain.aliasCanonicalRefs({
       refs: refs.map((r) => ({ slug: r.slug, source_id: r.source_id })),
       source_ids: sourceIds,
@@ -108,3 +113,8 @@ export const aliasCanonicalRefs: StoreMember<[refs: AliasRef[], policy?: PageRea
       exclude_private: excludePrivate ?? null,
     }));
   };
+
+export const recordRenameAlias: StoreMember<[sourceId: string, oldSlug: string, newSlug: string], void> = async (brain, sourceId, oldSlug, newSlug) => {
+  if (oldSlug === newSlug) return;
+  await storeCall({ member: 'recordRenameAlias', sourceId }, () => brain.recordRenameAlias(sourceId, oldSlug, newSlug));
+};

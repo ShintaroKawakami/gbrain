@@ -19,7 +19,7 @@
       "category_scores": {
         "brain": 90,
         "meta": 100,
-        "ops": 95,
+        "ops": 100,
         "skill": 95
       },
       "checks": [
@@ -347,39 +347,10 @@
         {
           "category": "ops",
           "elapsed_ms": "<volatile>",
-          "fix": {
-            "actor": "agent",
-            "argv": [
-              "gbrain",
-              "upgrade",
-              "--restart-only",
-              "--dry-run",
-              "--json",
-              "--brain",
-              "host"
-            ],
-            "command": "gbrain upgrade --restart-only --dry-run --json --brain host",
-            "consent": [],
-            "docs": "https://github.com/garrytan/gbrain/blob/master/docs/guides/upgrades-auto-update.md#restart",
-            "next": "run",
-            "requires_exclusive": false,
-            "verify": {
-              "argv": [
-                "gbrain",
-                "doctor",
-                "--only",
-                "self_upgrade_health",
-                "--json",
-                "--brain",
-                "host"
-              ]
-            },
-            "why": "Read-only: lists every gbrain process on this host with the restart each one needs and the steps the upgrade cannot take."
-          },
-          "message": "gbrain upgrade refuses on this host: worker pid 1142 (build not recorded) runs from another gbrain install, which this upgrade does not change, so a restart brings it back on the old build: move the install at /Users/shintaro/mcp-servers/gbrain-mcp (v0.60.772.0) to the release being installed: for a git clone, `git -C /Users/shintaro/mcp-servers/gbrain-mcp fetch --tags origin && git -C /Users/shintaro/mcp-servers/gbrain-mcp checkout vpending && bun install --cwd /Users/shintaro/mcp-servers/gbrain-mcp`; otherwise start this process from the upgraded install instead; then run the upgrade again. serve pid 92570 (build not recorded) runs from another gbrain install, which this upgrade does not change, so a restart brings it back on the old build: move the install at /Users/shintaro/mcp-servers/gbrain-mcp (v0.60.772.0) to the release being installed: for a git clone, `git -C /Users/shintaro/mcp-servers/gbrain-mcp fetch --tags origin && git -C /Users/shintaro/mcp-servers/gbrain-mcp checkout vpending && bun install --cwd /Users/shintaro/mcp-servers/gbrain-mcp`; otherwise start this process from the upgraded install instead; then run the upgrade again. (mode=notify; channel=stable (config)).",
+          "message": "mode=notify; channel=stable (config)",
           "name": "self_upgrade_health",
           "priority": "hygiene",
-          "status": "warn"
+          "status": "ok"
         },
         {
           "category": "ops",
@@ -601,7 +572,7 @@
               "explicit_retention_days": null,
               "over_target": false,
               "target_bytes": 8589934592,
-              "used_bytes": 19195
+              "used_bytes": "<volatile>"
             },
             "inspected": 2,
             "outstanding": [],
@@ -611,7 +582,7 @@
             "verify": "gbrain doctor --only persistence_capacity --json"
           },
           "elapsed_ms": "<volatile>",
-          "message": "No cumulative write cap is set (the default), so receipt storage never refuses or pauses a write; it holds 19195 reserved bytes, and receipts not yet compacted are under the housekeeping target of 8589934592.",
+          "message": "No cumulative write cap is set (the default), so receipt storage never refuses or pauses a write; it holds <reserved-bytes> reserved bytes, and receipts not yet compacted are under the housekeeping target of 8589934592.",
           "name": "persistence_capacity",
           "priority": "hygiene",
           "status": "ok"
@@ -1427,7 +1398,7 @@
         {
           "category": "meta",
           "elapsed_ms": "<volatile>",
-          "message": "Active pack: gbrain-base-v2 v1.7.0 (28 types, 17 link verbs)",
+          "message": "Active pack: gbrain-base-v2 v1.7.0 (28 types, 19 link verbs)",
           "name": "schema_pack_active",
           "priority": "hygiene",
           "status": "ok"
@@ -2784,6 +2755,13 @@
                 "reader": "grok-files"
               },
               {
+                "harness": "gemini-cli",
+                "newest_archived_day": null,
+                "newest_session_day": null,
+                "readable": false,
+                "reader": "gemini-cli-files"
+              },
+              {
                 "harness": "openclaw",
                 "newest_archived_day": null,
                 "newest_session_day": null,
@@ -2797,7 +2775,7 @@
             "stale_days": 2
           },
           "elapsed_ms": "<volatile>",
-          "message": "Conversation archive is on; no readable sessions for claude-code, codex, openclaw, grok (gbrain transcripts archive status names each reader); not read by an archive run yet: hermes.",
+          "message": "Conversation archive is on; no readable sessions for claude-code, codex, openclaw, grok, gemini-cli (gbrain transcripts archive status names each reader); not read by an archive run yet: hermes.",
           "name": "transcript_archive_freshness",
           "priority": "hygiene",
           "readiness_state": "not_applicable",
@@ -3860,6 +3838,32 @@
           "status": "ok"
         },
         {
+          "category": "brain",
+          "details": {
+            "checked": 0,
+            "confirmed": [],
+            "docs": "docs/guides/checkpoint-compaction.md"
+          },
+          "elapsed_ms": "<volatile>",
+          "message": "No tracked compiled summaries.",
+          "name": "compiled_context_withdrawal_stale",
+          "priority": "p0",
+          "status": "ok"
+        },
+        {
+          "category": "brain",
+          "details": {
+            "checked": 0,
+            "docs": "docs/guides/checkpoint-compaction.md",
+            "issues": []
+          },
+          "elapsed_ms": "<volatile>",
+          "message": "No compiled summary hygiene issues.",
+          "name": "compiled_context_withdrawal_hygiene",
+          "priority": "hygiene",
+          "status": "ok"
+        },
+        {
           "category": "ops",
           "details": {
             "consumers": [],
@@ -4385,48 +4389,17 @@
           "details": {
             "bytes": 32768,
             "docs": "docs/mcp/ADMIN.md#request-log-retention",
-            "retention_days": null,
+            "last_prune": null,
+            "pruned_before": null,
+            "retention_days": 90,
             "rows": 0,
-            "rows_exact": true
+            "rows_exact": true,
+            "rows_past_window": false
           },
           "elapsed_ms": "<volatile>",
-          "fix": {
-            "actor": "agent",
-            "argv": [
-              "gbrain",
-              "config",
-              "set",
-              "cycle.purge.mcp_request_log_retention_days",
-              "90",
-              "--brain",
-              "host"
-            ],
-            "command": "gbrain config set cycle.purge.mcp_request_log_retention_days 90 --brain host",
-            "consent": [
-              "destructive"
-            ],
-            "docs": "https://github.com/garrytan/gbrain/blob/master/docs/mcp/ADMIN.md#request-log-retention",
-            "next": "ask_user",
-            "requires_exclusive": false,
-            "user_message": "Your MCP request log holds 0 row(s) (0.0 MB) and nothing prunes it. Turn on 90-day retention? Request details older than 90 days (operation, status, parameters, errors) will be deleted and cannot be restored; per-client totals and audit rows are kept.",
-            "verify": {
-              "argv": [
-                "gbrain",
-                "doctor",
-                "--only",
-                "mcp_request_log_retention",
-                "--json",
-                "--brain",
-                "host"
-              ]
-            },
-            "why": "Turns on the request-log prune: the next cycle purge phase (or, on a PGLite brain, a live serve within the hour) deletes request rows older than 90 days. Per-client lifetime totals and the audit rows (surface, memory-setting and access changes) are kept."
-          },
-          "message": "The MCP request log holds 0 row(s) (0.0 MB); request-log retention is off, so it keeps every request.",
+          "message": "Request-log retention is 90 days; the log holds 0 row(s) (0.0 MB). No prune has run yet.",
           "name": "mcp_request_log_retention",
           "priority": "hygiene",
-          "readiness_state": "disabled_by_choice",
-          "severity": "info",
           "status": "ok"
         },
         {
@@ -4885,7 +4858,7 @@
         {
           "category": "meta",
           "elapsed_ms": "<volatile>",
-          "message": "Active pack gbrain-base-v2@1.7.0+f1691ae3 is current (no successor declared)",
+          "message": "Active pack gbrain-base-v2@1.7.0+c897d4c4 is current (no successor declared)",
           "name": "pack_upgrade_available",
           "priority": "hygiene",
           "status": "ok"
@@ -4911,11 +4884,11 @@
       "db_url_source": null,
       "elapsed_ms": "<volatile>",
       "engine": "pglite",
-      "health_score": 80,
+      "health_score": 85,
       "priority_counts": {
         "hygiene_failures": 0,
         "hygiene_unknown": 1,
-        "hygiene_warnings": 4,
+        "hygiene_warnings": 3,
         "p0_failures": 0,
         "p0_unknown": 0,
         "p0_warnings": 0
@@ -4927,53 +4900,21 @@
         {
           "fix": "embedding: declared dims=3072 but actual is vector(1024). Fix one side: update config OR ALTER TABLE content_chunks ALTER COLUMN embedding TYPE vector(3072);",
           "name": "embedding_column_registry",
+          "priority": "hygiene",
           "status": "warn",
           "tier": "symptom"
         },
         {
           "fix": "Schema width mismatch: content_chunks.embedding is vector(1024) but gateway resolved embedding_dimensions = 3072.\n\nEmbedding dimension mismatch detected.\n\n  Existing column: vector(1024)\n  Requested:       vector(3072)  (openai:text-embedding-3-large)\n\nSwitching dims re-embeds every chunk and fact;\nPGLite cannot ALTER vector column types in place (pgvector ships as WASM).\n\nKeep this brain's width (no rebuild; pages and facts kept):\n\n  gbrain init --force --embedding-model openai:text-embedding-3-large --embedding-dimensions 1024 --path <home>/.gbrain/brain.pglite\n\nChange the width (re-embeds; pages and DB-only facts kept; preview first):\n\n  gbrain migrate embeddings --to openai:text-embedding-3-large --dim 3072 --dry-run\n\nLast resort (moves the datastore aside; DB-only pages and facts are NOT carried over):\n\n  gbrain reinit-pglite --embedding-model openai:text-embedding-3-large --embedding-dimensions 3072\n\nFull guide: docs/embedding-migrations.md",
           "name": "embedding_width_consistency",
-          "status": "warn",
-          "tier": "symptom"
-        },
-        {
-          "action": {
-            "actor": "agent",
-            "argv": [
-              "gbrain",
-              "upgrade",
-              "--restart-only",
-              "--dry-run",
-              "--json",
-              "--brain",
-              "host"
-            ],
-            "command": "gbrain upgrade --restart-only --dry-run --json --brain host",
-            "consent": [],
-            "docs": "https://github.com/garrytan/gbrain/blob/master/docs/guides/upgrades-auto-update.md#restart",
-            "next": "run",
-            "requires_exclusive": false,
-            "verify": {
-              "argv": [
-                "gbrain",
-                "doctor",
-                "--only",
-                "self_upgrade_health",
-                "--json",
-                "--brain",
-                "host"
-              ]
-            },
-            "why": "Read-only: lists every gbrain process on this host with the restart each one needs and the steps the upgrade cannot take."
-          },
-          "fix": "gbrain upgrade refuses on this host: worker pid 1142 (build not recorded) runs from another gbrain install, which this upgrade does not change, so a restart brings it back on the old build: move the install at /Users/shintaro/mcp-servers/gbrain-mcp (v0.60.772.0) to the release being installed: for a git clone, `git -C /Users/shintaro/mcp-servers/gbrain-mcp fetch --tags origin && git -C /Users/shintaro/mcp-servers/gbrain-mcp checkout vpending && bun install --cwd /Users/shintaro/mcp-servers/gbrain-mcp`; otherwise start this process from the upgraded install instead; then run the upgrade again. serve pid 92570 (build not recorded) runs from another gbrain install, which this upgrade does not change, so a restart brings it back on the old build: move the install at /Users/shintaro/mcp-servers/gbrain-mcp (v0.60.772.0) to the release being installed: for a git clone, `git -C /Users/shintaro/mcp-servers/gbrain-mcp fetch --tags origin && git -C /Users/shintaro/mcp-servers/gbrain-mcp checkout vpending && bun install --cwd /Users/shintaro/mcp-servers/gbrain-mcp`; otherwise start this process from the upgraded install instead; then run the upgrade again. (mode=notify; channel=stable (config)).",
-          "name": "self_upgrade_health",
+          "priority": "hygiene",
           "status": "warn",
           "tier": "symptom"
         },
         {
           "fix": "65 new built-in skill(s) available that this workspace hasn't installed: academic-verify, archive-crawler, article-enrichment, ask-user, blog-ingest, book-mirror, brain-ingest-gate, brain-link-discipline, … +57 more. Add them with `gbrain skillpack sync`.",
           "name": "skill_currency",
+          "priority": "hygiene",
           "status": "warn",
           "tier": "symptom"
         }

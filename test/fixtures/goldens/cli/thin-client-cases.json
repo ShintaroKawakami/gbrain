@@ -12,7 +12,7 @@
         "gbrain mcp verify --client ID --harness ID --url URL --credentials-file FILE [--delegate]",
         "gbrain mcp admin --help",
         "gbrain mcp adapters | profiles",
-        "gbrain mcp expose [--port N] [--funnel] [--surface verbs|starter|full] [--enable-dcr] [--no-tailscale] [--no-service] [--no-install] [--force] [--dry-run] [--yes] [--json]",
+        "gbrain mcp expose [--port N] [--funnel] [--surface verbs|core|starter|full] [--enable-dcr] [--no-tailscale] [--no-service] [--no-install] [--force] [--dry-run] [--yes] [--json]",
         "gbrain mcp expose --status [--json]",
         "gbrain mcp expose --remove [--yes] [--json]",
         "",
@@ -884,6 +884,17 @@
       "stderr": [
         "Error [requires_local_engine]: `gbrain apple-contacts` requires a local engine. This install is a thin client of http://127.0.0.1:1/mcp.",
         "Fix: gbrain apple-contacts",
+        "Docs: https://github.com/garrytan/gbrain/blob/master/docs/guides/error-codes.md#requires_local_engine"
+      ],
+      "stdout": []
+    },
+    {
+      "argv": "works",
+      "exitCode": 1,
+      "stderr": [
+        "Error [requires_local_engine]: `gbrain works` is not routable (thin-client of http://127.0.0.1:1/mcp); run it on the brain host.",
+        "Fix: gbrain works",
+        "Why: Published-works registration and sync run on the brain host; remote agents read published works via search and get_page.",
         "Docs: https://github.com/garrytan/gbrain/blob/master/docs/guides/error-codes.md#requires_local_engine"
       ],
       "stdout": []

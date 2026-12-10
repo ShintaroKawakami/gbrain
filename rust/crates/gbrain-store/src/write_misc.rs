@@ -94,7 +94,7 @@ impl Store {
             incarnation: r.incarnation,
             archived: r.archived,
             local_path: r.local_path,
-            config: r.config,
+            config: r.config.into_inner(),
         }))
     }
 
@@ -114,6 +114,7 @@ impl Store {
             let Some(mut record) = read_source(&*tx, source_id)? else {
                 return Ok(false);
             };
+            crate::guest_sources::refuse_local_path_on_guest(&*tx, source_id)?;
             if let Some(name) = name {
                 // The unique name index fails the SQL UPDATE when another source has the name, and the failure rolls
                 // the whole statement back, the sources trigger's hold with it: refuse before anything is written.

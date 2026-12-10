@@ -13,7 +13,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { OWNER_ONLY_HELD } from '../core/access/owner-only.ts';
+import { ANY_OWNER_ONLY_SQL, OWNER_ONLY_HELD } from '../core/access/owner-only.ts';
 import { ownerOnlyReadsCompleteExpr } from '../core/schema-migrations/v328-owner-only-reads-complete.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import type { ColumnMeta } from '../core/persistence/engine-graduation.types.ts';
@@ -29,6 +29,7 @@ import type { SchemaIdentity } from './reseed-state.ts';
 import { confirmSchema, inApprovedSchema, pinSearchPath } from './schema-bound.ts';
 import { checkMarksInSnapshot, lockTables, MARKS_TABLE, probeOwnerOnlyMarks, retryOnce, type MarksState } from './marks-probe.ts';
 import { countSeedGaps, primaryTables, type SeedCount, type SeedQuery } from './seed-gaps.ts';
+import { probeSeedFingerprintContext, type SeedFingerprintContext } from './seed-fingerprint-context.ts';
 import {
   checkTablesInSnapshot, DEFAULT_SEED_LOCK_TIMEOUT_MS, discoverSeedTables, lockNames, readsCompleteExpr, readsLimitedError, relationTables, refuseLimitedReads, SeedReadsLimitedError, unselectable,
   type SeedTables,
@@ -65,6 +66,7 @@ function budgetText(budgetMs: number): string {
 /** The store calls the seed makes: `RustStore`'s seed methods. */
 export interface SeedTarget {
   seedPlan(): Promise<SeedPlan>;
+  configureSeedFingerprintContext(seedId: string, context: SeedFingerprintContext): Promise<void>;
   importRelation(seedId: string, relation: string, rows: SeedRow[], digests?: SeedDigest[]): Promise<SeedImportResult>;
   /** The primary's owner-only held flag was set at the seed's snapshot: the store holds too. Resolves true when it wrote the record. */
   holdOwnerOnly(seedId: string): Promise<boolean>;
@@ -88,6 +90,8 @@ export interface SeedRecord {
   started_at: string;
   finished_at: string;
   primary_engine: string;
+  /** Validated SQL fingerprint semantics of the primary at seed time. */
+  fingerprint_context?: SeedFingerprintContext;
   /** Whether the brain used managed storage when the seed read it (right before the snapshot). Absent in a record written before this field existed. */
   storage?: ManagedStorageRecord;
   relations: Record<string, SeedRelationRecord>;
@@ -153,7 +157,15 @@ const PROJECTION_JOB_COLUMNS = [
 ] as const;
 
 /** The owner-only held flag (migration v322): a comment on `owner_only_marks`. False on a primary with no such table. */
-const OWNER_ONLY_HELD_SQL = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_description d WHERE d.objoid = pg_catalog.to_regclass('public.owner_only_marks') AND d.classoid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objsubid = 0 AND d.description = $1)::text AS held";
+const OWNER_ONLY_HELD_EXPR = "EXISTS (SELECT 1 FROM pg_catalog.pg_description d WHERE d.objoid = pg_catalog.to_regclass('public.owner_only_marks') AND d.classoid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objsubid = 0 AND d.description = $1)";
+const OWNER_ONLY_HELD_SQL = `SELECT ${OWNER_ONLY_HELD_EXPR}::text AS held`;
+/**
+ * The held flag, whether the marks table exists, and whether this login may select the sources, all from the catalog: no
+ * table is read, so a revoked privilege cannot fail it. `ANY_OWNER_ONLY_SQL` runs on its own, only when it is needed.
+ */
+const OWNER_ONLY_GUARD_SQL = `SELECT ${OWNER_ONLY_HELD_EXPR}::text AS held,
+  (pg_catalog.to_regclass('public.owner_only_marks') IS NOT NULL)::text AS marks,
+  coalesce(pg_catalog.has_table_privilege(pg_catalog.to_regclass('sources'), 'SELECT'), false)::text AS sources`;
 
 /**
  * Whether the primary's owner-only held flag is set. No row shows it, so neither a follow apply nor a relation digest
@@ -161,6 +173,23 @@ const OWNER_ONLY_HELD_SQL = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_descript
  */
 export async function primaryOwnerOnlyHeld(query: SeedQuery): Promise<boolean> {
   return (await query(OWNER_ONLY_HELD_SQL, [OWNER_ONLY_HELD]))[0]?.held === 'true';
+}
+
+/**
+ * What the primary's owner-only guard reads (`gbrain_owner_only_lineage()`): `held`, its held flag; `guarded`, the flag or an
+ * owner-only source this login reads, so a copy that loses the flag's comment still sees the guard on; `marks`, whether it
+ * has an `owner_only_marks` table at all (a primary without one protects nothing by marks). The flag is read first, from the
+ * catalog: a held primary is guarded whatever this login may read, and the sources are read only when the flag is off. A
+ * login that may not select the sources cannot tell whether one is owner-only, so the guard counts as on.
+ */
+export async function primaryOwnerOnlyGuard(query: SeedQuery): Promise<{ held: boolean; guarded: boolean; marks: boolean }> {
+  const row = (await query(OWNER_ONLY_GUARD_SQL, [OWNER_ONLY_HELD]))[0];
+  const held = row?.held === 'true';
+  const marks = row?.marks === 'true';
+  if (held || !marks) return { held, guarded: held, marks };
+  if (row?.sources !== 'true') return { held, guarded: true, marks };
+  const source = (await query(`SELECT (${ANY_OWNER_ONLY_SQL})::text AS source`))[0]?.source === 'true';
+  return { held, guarded: source, marks };
 }
 
 /**
@@ -300,6 +329,12 @@ export async function runSeed(primary: BrainEngine, target: SeedTarget, opts: Se
   let touched = false;
   const store: SeedTarget = {
     seedPlan: () => target.seedPlan(),
+    configureSeedFingerprintContext: (id, context) => {
+      // Configuration claims the target and atomically moves it to seeded format.
+      // Any later snapshot refusal therefore leaves a partial store.
+      touched = true;
+      return target.configureSeedFingerprintContext(id, context);
+    },
     holdOwnerOnly: id => { touched = true; return target.holdOwnerOnly(id); },
     importRelation: (id, relation, rows, digests) => { touched = true; return target.importRelation(id, relation, rows, digests); },
   };
@@ -311,6 +346,8 @@ export async function runSeed(primary: BrainEngine, target: SeedTarget, opts: Se
     // Held to the approved schema, when there is one, in a transaction of its own (not the snapshot: its first query would fix it too early).
     const { marks, found } = await inApprovedSchema(primary, opts.schema, async source => {
       const run = outsideQuery(source);
+      // The whole lower()/space table here, outside the locked snapshot; the snapshot re-reads only the cheap probe.
+      await probeSeedFingerprintContext(run, { table: true });
       return { marks: await probeOwnerOnlyMarks(run), found: await discoverSeedTables(run) };
     });
     // A table this login cannot select is refused without a lock attempt on it.
@@ -358,6 +395,7 @@ async function seedAttempt(primary: BrainEngine, target: SeedTarget, opts: SeedO
     }
     await query(DIGEST_SESSION_SETTINGS);
     if (a.schema) await confirmSchema(query, a.schema);
+    const fingerprintContext = await probeSeedFingerprintContext(query);
     const inSnapshot = await checkMarksInSnapshot(query, marks);
     await checkTablesInSnapshot(query, found);
     // A marks table this login cannot read: refused, with no lock taken and no function consulted.
@@ -368,6 +406,7 @@ async function seedAttempt(primary: BrainEngine, target: SeedTarget, opts: SeedO
     // while it copies is seen too. The marks are checked by `refuseUnreadableMarks`, under their own code.
     await refuseLimitedReads(query, found, a.touched() ? 'partial' : 'none');
     await refuseUnreadableMarks(query);
+    await target.configureSeedFingerprintContext(seedId, fingerprintContext);
     // The check above is a statement of its own, and role membership is checked against the live catalog: every batch
     // and count below carries the same test in its own statement, so a membership revoked after it never reads as fewer rows.
     const complete = readsCompleteExpr(found);
@@ -435,6 +474,7 @@ async function seedAttempt(primary: BrainEngine, target: SeedTarget, opts: SeedO
       started_at: started.toISOString(),
       finished_at: now().toISOString(),
       primary_engine: opts.primaryEngine,
+      fingerprint_context: fingerprintContext,
       ...(opts.storage ? { storage: opts.storage } : {}),
       relations,
       losses: { values, not_copied: notCopied, gaps },

@@ -23,6 +23,8 @@ import { resolveExcludePrivatePages, worldOnlyFacts } from './private-visibility
 import { admitted, collectFactCandidates, FACTS_ARM_COSINE_MIN, factRecency, laterRetractions, queryTerms, scoreFactCandidates, type FactCandidate as PoolCandidate, type FactPoolScope } from './fact-relevance.ts';
 import { readSlotHistory, slotWindows } from './slot-history.ts';
 import { pageReadFilter } from './read-policy-sql.ts';
+import { truncateUtf8 } from '../text-safe.ts';
+import { rederiveHiddenSql } from '../eligibility/sql.ts';
 import { enforceTokenBudget, resultTokens } from './token-budget.ts';
 import { configFlagOn, factDateHeader, factObservationDates } from './evidence-date.ts';
 import { collapseFactReads } from '../facts/capture-dedup.ts';
@@ -32,6 +34,7 @@ import { factsFromQuotedPages } from './transcript-quote.ts';
 import { addDays, findTimeMentions, type DayRange } from '../temporal-grammar.ts';
 import { withDecideContested, type ContestedLookup } from '../facts/contested-claims.ts';
 import type { Contested } from '../eligibility/labels.ts';
+import { filterExcludedRows, matchesNegativeFilter, type ParsedQueryOperators } from './query-operators.ts';
 
 export { queryTerms } from './fact-relevance.ts';
 
@@ -185,6 +188,8 @@ export interface FactsArmScope {
   sourceId?: string; sourceIds?: string[]; remote: boolean;
   /** #5575 read floor and activation control, applied in the candidate SQL like every retrieval arm. */
   minTrust?: TrustTier; suppressFlagged?: boolean;
+  /** sb2-09 PR 2: single-AST exclusions checked on raw authored c.fact before wrapping. */
+  operators?: ParsedQueryOperators;
 }
 
 type FactCandidate = PoolCandidate;
@@ -198,9 +203,11 @@ const day = (v: Date | string | null) => (v ? new Date(v).toISOString().slice(0,
 /** The active facts that match `query`, newest valid_from first (at most MAX_FACT_ROWS). */
 export async function matchQueryFacts(engine: BrainEngine, query: string, scope: FactsArmScope, queryEmbedding?: Float32Array | null): Promise<FactCandidate[]> {
   const { candidates } = await collectFactCandidates(engine, query, await poolScope(engine, scope), queryEmbedding, { depth: { keyword: 50, cosine: 10, entity: MAX_FACT_ROWS } });
+  const ops = scope.operators;
   const terms = queryTerms(query);
   const matched = (c: FactCandidate) => { const haystack = `${c.fact} ${c.entity_slug ?? ''}`.toLowerCase(); return terms.filter(t => haystack.includes(t)).length; };
   return candidates
+    .filter(c => !(ops?.hasExclusions && matchesNegativeFilter(c.fact, ops)))
     .filter(c => c.entity || (c.similarity ?? -1) >= FACT_COSINE_MIN || (terms.length > 0 && matched(c) >= Math.max(Math.min(2, terms.length), Math.ceil(terms.length * TERM_SHARE_MIN))))
     .sort((a, b) => factRecency(b) - factRecency(a) || Number(b.id) - Number(a.id))
     .slice(0, MAX_FACT_ROWS);
@@ -222,7 +229,7 @@ async function observedDates(engine: BrainEngine, facts: FactCandidate[], readSc
 function factRow(f: FactCandidate, score: number, pageSlug: string | undefined, fromQuotedPage: boolean, observed: Map<number, string> | null): SearchResult {
   const from = day(f.valid_from);
   const until = day(f.valid_until);
-  const args: Record<string, string> = f.entity_slug ? { entity: f.entity_slug } : { grep: f.fact.slice(0, 60) };
+  const args: Record<string, string> = f.entity_slug ? { entity: f.entity_slug } : { grep: truncateUtf8(f.fact, 60) };
   if (f.source_id !== 'default') args.source_id = f.source_id;
   return {
     result_type: 'fact', fact_id: String(f.id), ...(pageSlug ? { page_slug: pageSlug } : {}), follow_up: { op: 'recall', args },
@@ -386,7 +393,9 @@ async function applyFactReserve(engine: BrainEngine, query: string, results: Sea
       .filter(s => admitted(s, 'reserve') && !pinned.has(Number(s.candidate.id))).map(s => s.candidate);
     const seen = new Set([...pinned, ...ranked.map(c => Number(c.id))]);
     const fallback = (history?.fallbackRows ?? []).filter(c => !seen.has(Number(c.id)));
-    const scored = [...(history?.rows ?? []), ...ranked, ...fallback];
+    const ops = opts.operators;
+    const rawScored = [...(history?.rows ?? []), ...ranked, ...fallback];
+    const scored = ops?.hasExclusions ? rawScored.filter(c => !matchesNegativeFilter(c.fact, ops)) : rawScored;
     if (!scored.length) return results;
     const callerRows = (await opts.rowCap?.().catch(() => 0)) ?? 0;
     const rowCap = Math.max(results.length, callerRows);
@@ -396,7 +405,10 @@ async function applyFactReserve(engine: BrainEngine, query: string, results: Sea
     const collapsed = await collapseFactReads(engine, scored.map(c => ({ ...c, id: Number(c.id), created_at: c.created_at ?? c.valid_from ?? new Date(0), visibility: c.visibility ?? '', attributed_to: c.attributed_to ?? null })));
     const members = collapsed.map(r => (r.collapsed_ids ?? [r.id]).map(id => byId.get(id)!));
     // GBRA-574 B5: later facts that retract or call off a pooled fact, read under the same policy.
-    const answers = policy.dated ? await laterRetractions(engine, scope, members.flat()).catch(() => new Map<number, FactCandidate[]>()) : new Map<number, FactCandidate[]>();
+    const rawAnswers = policy.dated ? await laterRetractions(engine, scope, members.flat()).catch(() => new Map<number, FactCandidate[]>()) : new Map<number, FactCandidate[]>();
+    const answers = ops?.hasExclusions
+      ? new Map([...rawAnswers.entries()].map(([k, v]) => [k, v.filter(r => !matchesNegativeFilter(r.fact, ops))]))
+      : rawAnswers;
     const retracting = [...new Map([...answers.values()].flat().filter(r => !byId.has(r.id)).map(r => [r.id, r])).values()];
     const { dates } = await observedDates(engine, [...members.flat(), ...retracting], opts.readScope);
     const said = (c: FactCandidate) => dates?.get(Number(c.id)) ?? day(c.created_at ?? c.valid_from) ?? '';
@@ -496,11 +508,13 @@ export async function applyFactSourcePages(engine: BrainEngine, query: string, r
   try {
     const { candidates, stems } = await collectFactCandidates(engine, query, await poolScope(engine, opts), opts.queryEmbedding,
       { depth: { keyword: 50, cosine: 50, entity: MAX_RESERVE_ROWS }, cosineForAll: true });
-    const ranked = scoreFactCandidates(query, candidates, queryTerms(query), stems).filter(s => admitted(s, 'reserve')).map(s => Number(s.candidate.id));
+    const ops = opts.operators;
+    const keptCands = ops?.hasExclusions ? candidates.filter(c => !matchesNegativeFilter(c.fact, ops)) : candidates;
+    const ranked = scoreFactCandidates(query, keptCands, queryTerms(query), stems).filter(s => admitted(s, 'reserve')).map(s => Number(s.candidate.id));
     if (!ranked.length) return results;
     const sources = await engine.executeRaw<{ id: number; page_id: number; slug: string; title: string | null; type: string | null }>(
       `SELECT f.id, p.id AS page_id, p.slug, p.title, p.type FROM facts f
-       JOIN pages p ON p.source_id = f.source_id AND p.slug = f.source_markdown_slug AND p.deleted_at IS NULL
+       JOIN pages p ON p.source_id = f.source_id AND p.slug = f.source_markdown_slug AND p.deleted_at IS NULL AND ${rederiveHiddenSql('pages', 'p')}
        WHERE f.id = ANY($1::bigint[]) AND f.source_markdown_slug IS DISTINCT FROM f.entity_slug`, [ranked]);
     const rank = new Map(ranked.map((id, i) => [id, i]));
     const present = new Set(results.map(r => r.page_id));
@@ -529,9 +543,10 @@ export async function applyFactSourcePages(engine: BrainEngine, query: string, r
         score: above - (added.length + 1) * 1e-9, stale: false,
       } as SearchResult);
     }
-    if (!added.length) return results;
+    const filteredAdded = ops?.hasExclusions ? filterExcludedRows(added, ops) : added;
+    if (!filteredAdded.length) return results;
     const rowCap = Math.max(results.length, (await opts.rowCap?.().catch(() => 0)) ?? 0);
-    return [...results.slice(0, at), ...added, ...results.slice(at)].slice(0, rowCap);
+    return [...results.slice(0, at), ...filteredAdded, ...results.slice(at)].slice(0, rowCap);
   } catch {
     return results;
   }

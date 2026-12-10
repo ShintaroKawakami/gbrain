@@ -23,7 +23,7 @@
         "category_scores": {
           "brain": 45,
           "meta": 95,
-          "ops": 95,
+          "ops": 100,
           "skill": 95
         },
         "checks": [
@@ -351,39 +351,10 @@
           {
             "category": "ops",
             "elapsed_ms": "<volatile>",
-            "fix": {
-              "actor": "agent",
-              "argv": [
-                "gbrain",
-                "upgrade",
-                "--restart-only",
-                "--dry-run",
-                "--json",
-                "--brain",
-                "host"
-              ],
-              "command": "gbrain upgrade --restart-only --dry-run --json --brain host",
-              "consent": [],
-              "docs": "https://github.com/garrytan/gbrain/blob/master/docs/guides/upgrades-auto-update.md#restart",
-              "next": "run",
-              "requires_exclusive": false,
-              "verify": {
-                "argv": [
-                  "gbrain",
-                  "doctor",
-                  "--only",
-                  "self_upgrade_health",
-                  "--json",
-                  "--brain",
-                  "host"
-                ]
-              },
-              "why": "Read-only: lists every gbrain process on this host with the restart each one needs and the steps the upgrade cannot take."
-            },
-            "message": "gbrain upgrade refuses on this host: worker pid 1142 (build not recorded) runs from another gbrain install, which this upgrade does not change, so a restart brings it back on the old build: move the install at /Users/shintaro/mcp-servers/gbrain-mcp (v0.60.772.0) to the release being installed: for a git clone, `git -C /Users/shintaro/mcp-servers/gbrain-mcp fetch --tags origin && git -C /Users/shintaro/mcp-servers/gbrain-mcp checkout vpending && bun install --cwd /Users/shintaro/mcp-servers/gbrain-mcp`; otherwise start this process from the upgraded install instead; then run the upgrade again. serve pid 92570 (build not recorded) runs from another gbrain install, which this upgrade does not change, so a restart brings it back on the old build: move the install at /Users/shintaro/mcp-servers/gbrain-mcp (v0.60.772.0) to the release being installed: for a git clone, `git -C /Users/shintaro/mcp-servers/gbrain-mcp fetch --tags origin && git -C /Users/shintaro/mcp-servers/gbrain-mcp checkout vpending && bun install --cwd /Users/shintaro/mcp-servers/gbrain-mcp`; otherwise start this process from the upgraded install instead; then run the upgrade again. (mode=notify; channel=stable (config)).",
+            "message": "mode=notify; channel=stable (config)",
             "name": "self_upgrade_health",
             "priority": "hygiene",
-            "status": "warn"
+            "status": "ok"
           },
           {
             "category": "ops",
@@ -621,7 +592,7 @@
                 "explicit_retention_days": null,
                 "over_target": false,
                 "target_bytes": 8589934592,
-                "used_bytes": 201918
+                "used_bytes": "<volatile>"
               },
               "inspected": 2,
               "outstanding": [],
@@ -631,7 +602,7 @@
               "verify": "gbrain doctor --only persistence_capacity --json"
             },
             "elapsed_ms": "<volatile>",
-            "message": "No cumulative write cap is set (the default), so receipt storage never refuses or pauses a write; it holds 201918 reserved bytes, and receipts not yet compacted are under the housekeeping target of 8589934592.",
+            "message": "No cumulative write cap is set (the default), so receipt storage never refuses or pauses a write; it holds <reserved-bytes> reserved bytes, and receipts not yet compacted are under the housekeeping target of 8589934592.",
             "name": "persistence_capacity",
             "priority": "hygiene",
             "status": "ok"
@@ -946,7 +917,7 @@
           {
             "category": "brain",
             "elapsed_ms": "<volatile>",
-            "message": "Extraction lag not applicable (20 pages — too few to assess); 1 page(s) pending link extraction (gbrain extract --stale finishes them)",
+            "message": "Extraction lag not applicable (20 pages — too few to assess)",
             "name": "links_extraction_lag",
             "priority": "hygiene",
             "status": "ok"
@@ -1643,7 +1614,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "Active pack: gbrain-base-v2 v1.7.0 (28 types, 17 link verbs)",
+            "message": "Active pack: gbrain-base-v2 v1.7.0 (28 types, 19 link verbs)",
             "name": "schema_pack_active",
             "priority": "hygiene",
             "status": "ok"
@@ -1864,7 +1835,7 @@
               },
               "why": "The plan lists which steps raise each score component, what they cost and the reachable maximum; it changes nothing."
             },
-            "message": "Brain score 20/100 (embed 0/35, links 0/25, timeline density (entity and event pages) 10/15, orphans 0/15, dead-links 10/10)",
+            "message": "Brain score 31/100 (embed off by choice, links 0/25, timeline density (entity and event pages) 10/15, orphans 0/15, dead-links 10/10)",
             "name": "brain_score",
             "priority": "hygiene",
             "status": "warn"
@@ -3215,6 +3186,13 @@
                   "reader": "grok-files"
                 },
                 {
+                  "harness": "gemini-cli",
+                  "newest_archived_day": null,
+                  "newest_session_day": null,
+                  "readable": false,
+                  "reader": "gemini-cli-files"
+                },
+                {
                   "harness": "openclaw",
                   "newest_archived_day": null,
                   "newest_session_day": null,
@@ -3228,7 +3206,7 @@
               "stale_days": 2
             },
             "elapsed_ms": "<volatile>",
-            "message": "Conversation archive is on; no readable sessions for claude-code, codex, openclaw, grok (gbrain transcripts archive status names each reader); not read by an archive run yet: hermes.",
+            "message": "Conversation archive is on; no readable sessions for claude-code, codex, openclaw, grok, gemini-cli (gbrain transcripts archive status names each reader); not read by an archive run yet: hermes.",
             "name": "transcript_archive_freshness",
             "priority": "hygiene",
             "readiness_state": "not_applicable",
@@ -4451,6 +4429,32 @@
             "status": "ok"
           },
           {
+            "category": "brain",
+            "details": {
+              "checked": 0,
+              "confirmed": [],
+              "docs": "docs/guides/checkpoint-compaction.md"
+            },
+            "elapsed_ms": "<volatile>",
+            "message": "No tracked compiled summaries.",
+            "name": "compiled_context_withdrawal_stale",
+            "priority": "p0",
+            "status": "ok"
+          },
+          {
+            "category": "brain",
+            "details": {
+              "checked": 0,
+              "docs": "docs/guides/checkpoint-compaction.md",
+              "issues": []
+            },
+            "elapsed_ms": "<volatile>",
+            "message": "No compiled summary hygiene issues.",
+            "name": "compiled_context_withdrawal_hygiene",
+            "priority": "hygiene",
+            "status": "ok"
+          },
+          {
             "category": "ops",
             "details": {
               "consumers": [],
@@ -5021,48 +5025,17 @@
             "details": {
               "bytes": 32768,
               "docs": "docs/mcp/ADMIN.md#request-log-retention",
-              "retention_days": null,
+              "last_prune": null,
+              "pruned_before": null,
+              "retention_days": 90,
               "rows": 0,
-              "rows_exact": true
+              "rows_exact": true,
+              "rows_past_window": false
             },
             "elapsed_ms": "<volatile>",
-            "fix": {
-              "actor": "agent",
-              "argv": [
-                "gbrain",
-                "config",
-                "set",
-                "cycle.purge.mcp_request_log_retention_days",
-                "90",
-                "--brain",
-                "host"
-              ],
-              "command": "gbrain config set cycle.purge.mcp_request_log_retention_days 90 --brain host",
-              "consent": [
-                "destructive"
-              ],
-              "docs": "https://github.com/garrytan/gbrain/blob/master/docs/mcp/ADMIN.md#request-log-retention",
-              "next": "ask_user",
-              "requires_exclusive": false,
-              "user_message": "Your MCP request log holds 0 row(s) (0.0 MB) and nothing prunes it. Turn on 90-day retention? Request details older than 90 days (operation, status, parameters, errors) will be deleted and cannot be restored; per-client totals and audit rows are kept.",
-              "verify": {
-                "argv": [
-                  "gbrain",
-                  "doctor",
-                  "--only",
-                  "mcp_request_log_retention",
-                  "--json",
-                  "--brain",
-                  "host"
-                ]
-              },
-              "why": "Turns on the request-log prune: the next cycle purge phase (or, on a PGLite brain, a live serve within the hour) deletes request rows older than 90 days. Per-client lifetime totals and the audit rows (surface, memory-setting and access changes) are kept."
-            },
-            "message": "The MCP request log holds 0 row(s) (0.0 MB); request-log retention is off, so it keeps every request.",
+            "message": "Request-log retention is 90 days; the log holds 0 row(s) (0.0 MB). No prune has run yet.",
             "name": "mcp_request_log_retention",
             "priority": "hygiene",
-            "readiness_state": "disabled_by_choice",
-            "severity": "info",
             "status": "ok"
           },
           {
@@ -5787,7 +5760,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "Active pack gbrain-base-v2@1.7.0+f1691ae3 is current (no successor declared)",
+            "message": "Active pack gbrain-base-v2@1.7.0+c897d4c4 is current (no successor declared)",
             "name": "pack_upgrade_available",
             "priority": "hygiene",
             "status": "ok"
@@ -5813,11 +5786,11 @@
         "db_url_source": null,
         "elapsed_ms": "<volatile>",
         "engine": "pglite",
-        "health_score": 30,
+        "health_score": 35,
         "priority_counts": {
           "hygiene_failures": 1,
           "hygiene_unknown": 1,
-          "hygiene_warnings": 10,
+          "hygiene_warnings": 9,
           "p0_failures": 0,
           "p0_unknown": 0,
           "p0_warnings": 0
@@ -5858,6 +5831,7 @@
             },
             "fix": "Source 'plain': no successful sync recorded; no attempt recorded; run `gbrain sync --source plain --no-pull`. 1 writer-owned canonical content source(s): upstream sync is not applicable; see canonical_content_writes for publication status",
             "name": "sync_freshness",
+            "priority": "hygiene",
             "status": "fail",
             "tier": "root"
           },
@@ -5889,8 +5863,9 @@
               },
               "why": "The plan lists which steps raise each score component, what they cost and the reachable maximum; it changes nothing."
             },
-            "fix": "Brain score 20/100 (embed 0/35, links 0/25, timeline density (entity and event pages) 10/15, orphans 0/15, dead-links 10/10)",
+            "fix": "Brain score 31/100 (embed off by choice, links 0/25, timeline density (entity and event pages) 10/15, orphans 0/15, dead-links 10/10)",
             "name": "brain_score",
+            "priority": "hygiene",
             "status": "warn",
             "tier": "symptom"
           },
@@ -5955,12 +5930,14 @@
             },
             "fix": "6 malformed facts or takes fence(s) wait: notes: 2 held file(s), 1 stored page(s), 2 unsynced file(s) (by tier: deterministic 3, llm 1, manual 1); oldest hold 0 h old; plain: 1 unsynced file(s) (by tier: deterministic 1). The deterministic, resolver and model-tier ones are not repaired automatically (no maintenance run has completed in the last 24 h); 1 need the manual edit the preview names. None of them blocks a sync. Preview: gbrain repair fences --source notes; gbrain repair fences --source plain. Model repair caps: $0.30 per page, $1.00 per day ($0.00 spent today).",
             "name": "fence_integrity",
+            "priority": "hygiene",
             "status": "warn",
             "tier": "symptom"
           },
           {
             "fix": "18 frontmatter issue(s). notes: 17 (YAML_PARSE=8, EMPTY_FRONTMATTER=1, MISSING_CLOSE=2, NESTED_QUOTES=1, NON_STRING_FIELD=2, NULL_BYTES=2, SLUG_MISMATCH=1); plain: 1 (YAML_PARSE=1). Fix: gbrain repair frontmatter --source <id> previews the line fix for every file it can repair (and names the manual fix for the rest, such as a missing opening ---); on an unmanaged checkout gbrain frontmatter validate <source-path> --fix applies the same safe fixes",
             "name": "frontmatter_integrity",
+            "priority": "hygiene",
             "status": "warn",
             "tier": "symptom"
           },
@@ -5994,6 +5971,7 @@
             },
             "fix": "13 file(s) have frontmatter gbrain repair frontmatter can fix: notes: 12 (FRONTMATTER_COMMENT_VALUE=1, needs_interpretation=4, MISSING_CLOSE=2, NESTED_QUOTES=1, YAML_PARSE=2, NULL_BYTES=2, SLUG_MISMATCH=1); plain: 1 (needs_interpretation=1). Preview with gbrain repair frontmatter --source notes; gbrain repair frontmatter --source plain (writes nothing; add --include-ambiguous for interpretations after the safe pass).",
             "name": "frontmatter_repairable",
+            "priority": "hygiene",
             "status": "warn",
             "tier": "symptom"
           },
@@ -6029,53 +6007,21 @@
             },
             "fix": "8 file(s) in Git sources are held and not imported; the rest of each sync continues. notes: 8 held (0 page(s) keep an older revision, 8 file(s) have no page), first: fences/llm.md [invalid_fence/no_header], fences/manual.md [invalid_fence/takes_kind_unsupported], fm/dash-line.md [invalid_frontmatter/needs_interpretation], fm/duplicate-key.md [invalid_frontmatter/needs_interpretation], fm/indented-close.md [invalid_frontmatter/yaml_parse]. A page whose newer file is held is read-only for put_page until the file is repaired, so do not retry a refused write. Inspect with gbrain sources status notes; then notes: preview the frontmatter and other fixes with gbrain repair frontmatter --source notes (writes nothing until a hash-bound apply); nothing repairs the fence and slug-conflict holds by itself (no maintenance run is active), so preview the content repairs with gbrain repair content --source notes (read-only, no model call: it lists each held file with its planned repair or the exact edit, kind by kind, and prints the apply command with --expect <hash>[,<hash>]), then run the apply command it prints.",
             "name": "git_held_files",
+            "priority": "hygiene",
             "status": "warn",
             "tier": "symptom"
           },
           {
             "fix": "Source `notes`: 1 page(s) use 1 type(s) pack `gbrain-base-v2` neither declares nor aliases: '2024' (1). List them with `gbrain schema review-orphans --source notes`, then declare the type (`gbrain schema add-type <type>`, which takes its primitive and prefix) or retype the pages to a declared type.",
             "name": "schema_pack_consistency",
-            "status": "warn",
-            "tier": "symptom"
-          },
-          {
-            "action": {
-              "actor": "agent",
-              "argv": [
-                "gbrain",
-                "upgrade",
-                "--restart-only",
-                "--dry-run",
-                "--json",
-                "--brain",
-                "host"
-              ],
-              "command": "gbrain upgrade --restart-only --dry-run --json --brain host",
-              "consent": [],
-              "docs": "https://github.com/garrytan/gbrain/blob/master/docs/guides/upgrades-auto-update.md#restart",
-              "next": "run",
-              "requires_exclusive": false,
-              "verify": {
-                "argv": [
-                  "gbrain",
-                  "doctor",
-                  "--only",
-                  "self_upgrade_health",
-                  "--json",
-                  "--brain",
-                  "host"
-                ]
-              },
-              "why": "Read-only: lists every gbrain process on this host with the restart each one needs and the steps the upgrade cannot take."
-            },
-            "fix": "gbrain upgrade refuses on this host: worker pid 1142 (build not recorded) runs from another gbrain install, which this upgrade does not change, so a restart brings it back on the old build: move the install at /Users/shintaro/mcp-servers/gbrain-mcp (v0.60.772.0) to the release being installed: for a git clone, `git -C /Users/shintaro/mcp-servers/gbrain-mcp fetch --tags origin && git -C /Users/shintaro/mcp-servers/gbrain-mcp checkout vpending && bun install --cwd /Users/shintaro/mcp-servers/gbrain-mcp`; otherwise start this process from the upgraded install instead; then run the upgrade again. serve pid 92570 (build not recorded) runs from another gbrain install, which this upgrade does not change, so a restart brings it back on the old build: move the install at /Users/shintaro/mcp-servers/gbrain-mcp (v0.60.772.0) to the release being installed: for a git clone, `git -C /Users/shintaro/mcp-servers/gbrain-mcp fetch --tags origin && git -C /Users/shintaro/mcp-servers/gbrain-mcp checkout vpending && bun install --cwd /Users/shintaro/mcp-servers/gbrain-mcp`; otherwise start this process from the upgraded install instead; then run the upgrade again. (mode=notify; channel=stable (config)).",
-            "name": "self_upgrade_health",
+            "priority": "hygiene",
             "status": "warn",
             "tier": "symptom"
           },
           {
             "fix": "65 new built-in skill(s) available that this workspace hasn't installed: academic-verify, archive-crawler, article-enrichment, ask-user, blog-ingest, book-mirror, brain-ingest-gate, brain-link-discipline, … +57 more. Add them with `gbrain skillpack sync`.",
             "name": "skill_currency",
+            "priority": "hygiene",
             "status": "warn",
             "tier": "symptom"
           },
@@ -6120,6 +6066,7 @@
             },
             "fix": "Visible pages have missing or stale text projections (1 queued Markdown/code page(s)); search and code results may be incomplete. Run `gbrain projections drain` to rebuild queued Markdown and code projections now; it is safe while `gbrain serve` runs on Postgres. For code metadata repair, run `gbrain reindex-code --force --no-embed`. If work stays pending, inspect the recorded source path. No repair or embedding was started by this check.",
             "name": "text_projection_readiness",
+            "priority": "hygiene",
             "status": "warn",
             "tier": "symptom"
           },
@@ -6152,6 +6099,7 @@
             },
             "fix": "1 timeline row(s) on 1 page(s) exist only in the database. Preview: gbrain repair timeline — apply: gbrain repair timeline --apply. 1 other row(s) cannot round-trip and are kept as-is.",
             "name": "timeline_history",
+            "priority": "hygiene",
             "status": "warn",
             "tier": "symptom"
           }
@@ -6188,7 +6136,7 @@
         "category_scores": {
           "brain": 45,
           "meta": 95,
-          "ops": 95,
+          "ops": 100,
           "skill": 95
         },
         "checks": [
@@ -6516,39 +6464,10 @@
           {
             "category": "ops",
             "elapsed_ms": "<volatile>",
-            "fix": {
-              "actor": "agent",
-              "argv": [
-                "gbrain",
-                "upgrade",
-                "--restart-only",
-                "--dry-run",
-                "--json",
-                "--brain",
-                "host"
-              ],
-              "command": "gbrain upgrade --restart-only --dry-run --json --brain host",
-              "consent": [],
-              "docs": "https://github.com/garrytan/gbrain/blob/master/docs/guides/upgrades-auto-update.md#restart",
-              "next": "run",
-              "requires_exclusive": false,
-              "verify": {
-                "argv": [
-                  "gbrain",
-                  "doctor",
-                  "--only",
-                  "self_upgrade_health",
-                  "--json",
-                  "--brain",
-                  "host"
-                ]
-              },
-              "why": "Read-only: lists every gbrain process on this host with the restart each one needs and the steps the upgrade cannot take."
-            },
-            "message": "gbrain upgrade refuses on this host: worker pid 1142 (build not recorded) runs from another gbrain install, which this upgrade does not change, so a restart brings it back on the old build: move the install at /Users/shintaro/mcp-servers/gbrain-mcp (v0.60.772.0) to the release being installed: for a git clone, `git -C /Users/shintaro/mcp-servers/gbrain-mcp fetch --tags origin && git -C /Users/shintaro/mcp-servers/gbrain-mcp checkout vpending && bun install --cwd /Users/shintaro/mcp-servers/gbrain-mcp`; otherwise start this process from the upgraded install instead; then run the upgrade again. serve pid 92570 (build not recorded) runs from another gbrain install, which this upgrade does not change, so a restart brings it back on the old build: move the install at /Users/shintaro/mcp-servers/gbrain-mcp (v0.60.772.0) to the release being installed: for a git clone, `git -C /Users/shintaro/mcp-servers/gbrain-mcp fetch --tags origin && git -C /Users/shintaro/mcp-servers/gbrain-mcp checkout vpending && bun install --cwd /Users/shintaro/mcp-servers/gbrain-mcp`; otherwise start this process from the upgraded install instead; then run the upgrade again. (mode=notify; channel=stable (config)).",
+            "message": "mode=notify; channel=stable (config)",
             "name": "self_upgrade_health",
             "priority": "hygiene",
-            "status": "warn"
+            "status": "ok"
           },
           {
             "category": "ops",
@@ -6786,7 +6705,7 @@
                 "explicit_retention_days": null,
                 "over_target": false,
                 "target_bytes": 8589934592,
-                "used_bytes": 201918
+                "used_bytes": "<volatile>"
               },
               "inspected": 2,
               "outstanding": [],
@@ -6796,7 +6715,7 @@
               "verify": "gbrain doctor --only persistence_capacity --json"
             },
             "elapsed_ms": "<volatile>",
-            "message": "No cumulative write cap is set (the default), so receipt storage never refuses or pauses a write; it holds 201918 reserved bytes, and receipts not yet compacted are under the housekeeping target of 8589934592.",
+            "message": "No cumulative write cap is set (the default), so receipt storage never refuses or pauses a write; it holds <reserved-bytes> reserved bytes, and receipts not yet compacted are under the housekeeping target of 8589934592.",
             "name": "persistence_capacity",
             "priority": "hygiene",
             "status": "ok"
@@ -7111,7 +7030,7 @@
           {
             "category": "brain",
             "elapsed_ms": "<volatile>",
-            "message": "Extraction lag not applicable (20 pages — too few to assess); 1 page(s) pending link extraction (gbrain extract --stale finishes them)",
+            "message": "Extraction lag not applicable (20 pages — too few to assess)",
             "name": "links_extraction_lag",
             "priority": "hygiene",
             "status": "ok"
@@ -7808,7 +7727,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "Active pack: gbrain-base-v2 v1.7.0 (28 types, 17 link verbs)",
+            "message": "Active pack: gbrain-base-v2 v1.7.0 (28 types, 19 link verbs)",
             "name": "schema_pack_active",
             "priority": "hygiene",
             "status": "ok"
@@ -8029,7 +7948,7 @@
               },
               "why": "The plan lists which steps raise each score component, what they cost and the reachable maximum; it changes nothing."
             },
-            "message": "Brain score 20/100 (embed 0/35, links 0/25, timeline density (entity and event pages) 10/15, orphans 0/15, dead-links 10/10)",
+            "message": "Brain score 31/100 (embed off by choice, links 0/25, timeline density (entity and event pages) 10/15, orphans 0/15, dead-links 10/10)",
             "name": "brain_score",
             "priority": "hygiene",
             "status": "warn"
@@ -9380,6 +9299,13 @@
                   "reader": "grok-files"
                 },
                 {
+                  "harness": "gemini-cli",
+                  "newest_archived_day": null,
+                  "newest_session_day": null,
+                  "readable": false,
+                  "reader": "gemini-cli-files"
+                },
+                {
                   "harness": "openclaw",
                   "newest_archived_day": null,
                   "newest_session_day": null,
@@ -9393,7 +9319,7 @@
               "stale_days": 2
             },
             "elapsed_ms": "<volatile>",
-            "message": "Conversation archive is on; no readable sessions for claude-code, codex, openclaw, grok (gbrain transcripts archive status names each reader); not read by an archive run yet: hermes.",
+            "message": "Conversation archive is on; no readable sessions for claude-code, codex, openclaw, grok, gemini-cli (gbrain transcripts archive status names each reader); not read by an archive run yet: hermes.",
             "name": "transcript_archive_freshness",
             "priority": "hygiene",
             "readiness_state": "not_applicable",
@@ -10628,6 +10554,32 @@
             "status": "ok"
           },
           {
+            "category": "brain",
+            "details": {
+              "checked": 0,
+              "confirmed": [],
+              "docs": "docs/guides/checkpoint-compaction.md"
+            },
+            "elapsed_ms": "<volatile>",
+            "message": "No tracked compiled summaries.",
+            "name": "compiled_context_withdrawal_stale",
+            "priority": "p0",
+            "status": "ok"
+          },
+          {
+            "category": "brain",
+            "details": {
+              "checked": 0,
+              "docs": "docs/guides/checkpoint-compaction.md",
+              "issues": []
+            },
+            "elapsed_ms": "<volatile>",
+            "message": "No compiled summary hygiene issues.",
+            "name": "compiled_context_withdrawal_hygiene",
+            "priority": "hygiene",
+            "status": "ok"
+          },
+          {
             "category": "ops",
             "details": {
               "consumers": [],
@@ -11198,48 +11150,17 @@
             "details": {
               "bytes": 32768,
               "docs": "docs/mcp/ADMIN.md#request-log-retention",
-              "retention_days": null,
+              "last_prune": null,
+              "pruned_before": null,
+              "retention_days": 90,
               "rows": 0,
-              "rows_exact": true
+              "rows_exact": true,
+              "rows_past_window": false
             },
             "elapsed_ms": "<volatile>",
-            "fix": {
-              "actor": "agent",
-              "argv": [
-                "gbrain",
-                "config",
-                "set",
-                "cycle.purge.mcp_request_log_retention_days",
-                "90",
-                "--brain",
-                "host"
-              ],
-              "command": "gbrain config set cycle.purge.mcp_request_log_retention_days 90 --brain host",
-              "consent": [
-                "destructive"
-              ],
-              "docs": "https://github.com/garrytan/gbrain/blob/master/docs/mcp/ADMIN.md#request-log-retention",
-              "next": "ask_user",
-              "requires_exclusive": false,
-              "user_message": "Your MCP request log holds 0 row(s) (0.0 MB) and nothing prunes it. Turn on 90-day retention? Request details older than 90 days (operation, status, parameters, errors) will be deleted and cannot be restored; per-client totals and audit rows are kept.",
-              "verify": {
-                "argv": [
-                  "gbrain",
-                  "doctor",
-                  "--only",
-                  "mcp_request_log_retention",
-                  "--json",
-                  "--brain",
-                  "host"
-                ]
-              },
-              "why": "Turns on the request-log prune: the next cycle purge phase (or, on a PGLite brain, a live serve within the hour) deletes request rows older than 90 days. Per-client lifetime totals and the audit rows (surface, memory-setting and access changes) are kept."
-            },
-            "message": "The MCP request log holds 0 row(s) (0.0 MB); request-log retention is off, so it keeps every request.",
+            "message": "Request-log retention is 90 days; the log holds 0 row(s) (0.0 MB). No prune has run yet.",
             "name": "mcp_request_log_retention",
             "priority": "hygiene",
-            "readiness_state": "disabled_by_choice",
-            "severity": "info",
             "status": "ok"
           },
           {
@@ -11964,7 +11885,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "Active pack gbrain-base-v2@1.7.0+f1691ae3 is current (no successor declared)",
+            "message": "Active pack gbrain-base-v2@1.7.0+c897d4c4 is current (no successor declared)",
             "name": "pack_upgrade_available",
             "priority": "hygiene",
             "status": "ok"
@@ -11990,11 +11911,11 @@
         "db_url_source": null,
         "elapsed_ms": "<volatile>",
         "engine": "pglite",
-        "health_score": 30,
+        "health_score": 35,
         "priority_counts": {
           "hygiene_failures": 1,
           "hygiene_unknown": 1,
-          "hygiene_warnings": 10,
+          "hygiene_warnings": 9,
           "p0_failures": 0,
           "p0_unknown": 0,
           "p0_warnings": 0
@@ -12035,6 +11956,7 @@
             },
             "fix": "Source 'plain': no successful sync recorded; no attempt recorded; run `gbrain sync --source plain --no-pull`. 1 writer-owned canonical content source(s): upstream sync is not applicable; see canonical_content_writes for publication status",
             "name": "sync_freshness",
+            "priority": "hygiene",
             "status": "fail",
             "tier": "root"
           },
@@ -12066,8 +11988,9 @@
               },
               "why": "The plan lists which steps raise each score component, what they cost and the reachable maximum; it changes nothing."
             },
-            "fix": "Brain score 20/100 (embed 0/35, links 0/25, timeline density (entity and event pages) 10/15, orphans 0/15, dead-links 10/10)",
+            "fix": "Brain score 31/100 (embed off by choice, links 0/25, timeline density (entity and event pages) 10/15, orphans 0/15, dead-links 10/10)",
             "name": "brain_score",
+            "priority": "hygiene",
             "status": "warn",
             "tier": "symptom"
           },
@@ -12132,12 +12055,14 @@
             },
             "fix": "6 malformed facts or takes fence(s) wait: notes: 2 held file(s), 1 stored page(s), 2 unsynced file(s) (by tier: deterministic 2, llm 1, manual 2); oldest hold 0 h old; plain: 1 unsynced file(s) (by tier: deterministic 1). The deterministic, resolver and model-tier ones are not repaired automatically (no maintenance run has completed in the last 24 h); 2 need the manual edit the preview names. None of them blocks a sync. Preview: gbrain repair fences --source notes; gbrain repair fences --source plain. Model repair caps: $0.30 per page, $1.00 per day ($0.00 spent today).",
             "name": "fence_integrity",
+            "priority": "hygiene",
             "status": "warn",
             "tier": "symptom"
           },
           {
             "fix": "20 frontmatter issue(s). notes: 19 (YAML_PARSE=9, EMPTY_FRONTMATTER=1, NESTED_QUOTES=2, MISSING_CLOSE=2, NON_STRING_FIELD=2, NULL_BYTES=2, SLUG_MISMATCH=1); plain: 1 (YAML_PARSE=1). Fix: gbrain repair frontmatter --source <id> previews the line fix for every file it can repair (and names the manual fix for the rest, such as a missing opening ---); on an unmanaged checkout gbrain frontmatter validate <source-path> --fix applies the same safe fixes",
             "name": "frontmatter_integrity",
+            "priority": "hygiene",
             "status": "warn",
             "tier": "symptom"
           },
@@ -12171,6 +12096,7 @@
             },
             "fix": "14 file(s) have frontmatter gbrain repair frontmatter can fix: notes: 13 (FRONTMATTER_COMMENT_VALUE=1, needs_interpretation=4, NESTED_QUOTES=2, YAML_PARSE=3, MISSING_CLOSE=2, NULL_BYTES=2, SLUG_MISMATCH=1); plain: 1 (needs_interpretation=1). Preview with gbrain repair frontmatter --source notes; gbrain repair frontmatter --source plain (writes nothing; add --include-ambiguous for interpretations after the safe pass).",
             "name": "frontmatter_repairable",
+            "priority": "hygiene",
             "status": "warn",
             "tier": "symptom"
           },
@@ -12206,53 +12132,21 @@
             },
             "fix": "8 file(s) in Git sources are held and not imported; the rest of each sync continues. notes: 8 held (0 page(s) keep an older revision, 8 file(s) have no page), first: fences/llm.md [invalid_fence/no_header], fences/manual.md [invalid_fence/takes_kind_unsupported], fm/dash-line.md [invalid_frontmatter/needs_interpretation], fm/duplicate-key.md [invalid_frontmatter/needs_interpretation], fm/indented-close.md [invalid_frontmatter/yaml_parse]. A page whose newer file is held is read-only for put_page until the file is repaired, so do not retry a refused write. Inspect with gbrain sources status notes; then notes: preview the frontmatter and other fixes with gbrain repair frontmatter --source notes (writes nothing until a hash-bound apply); nothing repairs the fence and slug-conflict holds by itself (no maintenance run is active), so preview the content repairs with gbrain repair content --source notes (read-only, no model call: it lists each held file with its planned repair or the exact edit, kind by kind, and prints the apply command with --expect <hash>[,<hash>]), then run the apply command it prints.",
             "name": "git_held_files",
+            "priority": "hygiene",
             "status": "warn",
             "tier": "symptom"
           },
           {
             "fix": "Source `notes`: 1 page(s) use 1 type(s) pack `gbrain-base-v2` neither declares nor aliases: '2024' (1). List them with `gbrain schema review-orphans --source notes`, then declare the type (`gbrain schema add-type <type>`, which takes its primitive and prefix) or retype the pages to a declared type.",
             "name": "schema_pack_consistency",
-            "status": "warn",
-            "tier": "symptom"
-          },
-          {
-            "action": {
-              "actor": "agent",
-              "argv": [
-                "gbrain",
-                "upgrade",
-                "--restart-only",
-                "--dry-run",
-                "--json",
-                "--brain",
-                "host"
-              ],
-              "command": "gbrain upgrade --restart-only --dry-run --json --brain host",
-              "consent": [],
-              "docs": "https://github.com/garrytan/gbrain/blob/master/docs/guides/upgrades-auto-update.md#restart",
-              "next": "run",
-              "requires_exclusive": false,
-              "verify": {
-                "argv": [
-                  "gbrain",
-                  "doctor",
-                  "--only",
-                  "self_upgrade_health",
-                  "--json",
-                  "--brain",
-                  "host"
-                ]
-              },
-              "why": "Read-only: lists every gbrain process on this host with the restart each one needs and the steps the upgrade cannot take."
-            },
-            "fix": "gbrain upgrade refuses on this host: worker pid 1142 (build not recorded) runs from another gbrain install, which this upgrade does not change, so a restart brings it back on the old build: move the install at /Users/shintaro/mcp-servers/gbrain-mcp (v0.60.772.0) to the release being installed: for a git clone, `git -C /Users/shintaro/mcp-servers/gbrain-mcp fetch --tags origin && git -C /Users/shintaro/mcp-servers/gbrain-mcp checkout vpending && bun install --cwd /Users/shintaro/mcp-servers/gbrain-mcp`; otherwise start this process from the upgraded install instead; then run the upgrade again. serve pid 92570 (build not recorded) runs from another gbrain install, which this upgrade does not change, so a restart brings it back on the old build: move the install at /Users/shintaro/mcp-servers/gbrain-mcp (v0.60.772.0) to the release being installed: for a git clone, `git -C /Users/shintaro/mcp-servers/gbrain-mcp fetch --tags origin && git -C /Users/shintaro/mcp-servers/gbrain-mcp checkout vpending && bun install --cwd /Users/shintaro/mcp-servers/gbrain-mcp`; otherwise start this process from the upgraded install instead; then run the upgrade again. (mode=notify; channel=stable (config)).",
-            "name": "self_upgrade_health",
+            "priority": "hygiene",
             "status": "warn",
             "tier": "symptom"
           },
           {
             "fix": "65 new built-in skill(s) available that this workspace hasn't installed: academic-verify, archive-crawler, article-enrichment, ask-user, blog-ingest, book-mirror, brain-ingest-gate, brain-link-discipline, … +57 more. Add them with `gbrain skillpack sync`.",
             "name": "skill_currency",
+            "priority": "hygiene",
             "status": "warn",
             "tier": "symptom"
           },
@@ -12297,6 +12191,7 @@
             },
             "fix": "Visible pages have missing or stale text projections (1 queued Markdown/code page(s)); search and code results may be incomplete. Run `gbrain projections drain` to rebuild queued Markdown and code projections now; it is safe while `gbrain serve` runs on Postgres. For code metadata repair, run `gbrain reindex-code --force --no-embed`. If work stays pending, inspect the recorded source path. No repair or embedding was started by this check.",
             "name": "text_projection_readiness",
+            "priority": "hygiene",
             "status": "warn",
             "tier": "symptom"
           },
@@ -12329,6 +12224,7 @@
             },
             "fix": "2 timeline row(s) on 2 page(s) exist only in the database. Preview: gbrain repair timeline — apply: gbrain repair timeline --apply. 1 other row(s) cannot round-trip and are kept as-is.",
             "name": "timeline_history",
+            "priority": "hygiene",
             "status": "warn",
             "tier": "symptom"
           }

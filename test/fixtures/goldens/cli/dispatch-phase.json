@@ -1115,7 +1115,17 @@
       "identity": {
         "hasSwitchCase": true,
         "phase": "post-connect",
-        "preConnectRules": [],
+        "preConnectRules": [
+          {
+            "condition": "command === 'identity' && await (await import('../commands/identity.ts')).maybeDelegateOwnerCard(loadConfig(), args)",
+            "connectsEngine": false,
+            "refusesThinClient": false,
+            "routesThinClient": false,
+            "terminates": true,
+            "thinClientCheck": false,
+            "unconditionalFor": []
+          }
+        ],
         "thinClient": "refuse",
         "thinClientRoutedSubcommands": []
       },
@@ -1649,6 +1659,25 @@
             "thinClientCheck": false,
             "unconditionalFor": [
               "reinit-pglite"
+            ]
+          }
+        ],
+        "thinClient": "none",
+        "thinClientRoutedSubcommands": []
+      },
+      "relay": {
+        "hasSwitchCase": false,
+        "phase": "pre-connect",
+        "preConnectRules": [
+          {
+            "condition": "command === 'relay'",
+            "connectsEngine": false,
+            "refusesThinClient": false,
+            "routesThinClient": false,
+            "terminates": true,
+            "thinClientCheck": false,
+            "unconditionalFor": [
+              "relay"
             ]
           }
         ],
@@ -2267,6 +2296,25 @@
         "thinClient": "none",
         "thinClientRoutedSubcommands": []
       },
+      "usage": {
+        "hasSwitchCase": false,
+        "phase": "pre-connect",
+        "preConnectRules": [
+          {
+            "condition": "command === 'usage'",
+            "connectsEngine": false,
+            "refusesThinClient": false,
+            "routesThinClient": false,
+            "terminates": true,
+            "thinClientCheck": false,
+            "unconditionalFor": [
+              "usage"
+            ]
+          }
+        ],
+        "thinClient": "none",
+        "thinClientRoutedSubcommands": []
+      },
       "value": {
         "hasSwitchCase": true,
         "phase": "post-connect",
@@ -2325,6 +2373,13 @@
           }
         ],
         "thinClient": "none",
+        "thinClientRoutedSubcommands": []
+      },
+      "works": {
+        "hasSwitchCase": true,
+        "phase": "post-connect",
+        "preConnectRules": [],
+        "thinClient": "refuse",
         "thinClientRoutedSubcommands": []
       }
     },
@@ -2427,7 +2482,7 @@
       },
       {
         "commands": [],
-        "condition": "!['serve', 'jobs', 'autopilot'].includes(command)",
+        "condition": "!['serve', 'jobs', 'autopilot', 'relay'].includes(command)",
         "connectsEngine": false,
         "refusesThinClient": false,
         "routesThinClient": false,

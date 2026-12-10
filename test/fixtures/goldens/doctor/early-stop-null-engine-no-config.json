@@ -185,32 +185,9 @@
     },
     {
       "elapsed_ms": "<volatile>",
-      "fix": {
-        "actor": "agent",
-        "argv": [
-          "gbrain",
-          "upgrade",
-          "--restart-only",
-          "--dry-run",
-          "--json"
-        ],
-        "consent": [],
-        "docs": "docs/guides/upgrades-auto-update.md#restart",
-        "requires_exclusive": false,
-        "verify": {
-          "argv": [
-            "gbrain",
-            "doctor",
-            "--only",
-            "self_upgrade_health",
-            "--json"
-          ]
-        },
-        "why": "Read-only: lists every gbrain process on this host with the restart each one needs and the steps the upgrade cannot take."
-      },
-      "message": "gbrain upgrade refuses on this host: worker pid 1142 (build not recorded) runs from another gbrain install, which this upgrade does not change, so a restart brings it back on the old build: move the install at /Users/shintaro/mcp-servers/gbrain-mcp (v0.60.772.0) to the release being installed: for a git clone, `git -C /Users/shintaro/mcp-servers/gbrain-mcp fetch --tags origin && git -C /Users/shintaro/mcp-servers/gbrain-mcp checkout vpending && bun install --cwd /Users/shintaro/mcp-servers/gbrain-mcp`; otherwise start this process from the upgraded install instead; then run the upgrade again. serve pid 92570 (build not recorded) runs from another gbrain install, which this upgrade does not change, so a restart brings it back on the old build: move the install at /Users/shintaro/mcp-servers/gbrain-mcp (v0.60.772.0) to the release being installed: for a git clone, `git -C /Users/shintaro/mcp-servers/gbrain-mcp fetch --tags origin && git -C /Users/shintaro/mcp-servers/gbrain-mcp checkout vpending && bun install --cwd /Users/shintaro/mcp-servers/gbrain-mcp`; otherwise start this process from the upgraded install instead; then run the upgrade again. (mode=notify).",
+      "message": "mode=notify",
       "name": "self_upgrade_health",
-      "status": "warn"
+      "status": "ok"
     },
     {
       "elapsed_ms": "<volatile>",

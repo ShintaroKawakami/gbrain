@@ -16,6 +16,7 @@ SETUP
   mcp verify --help                 Verify connection, permissions, and memory
   setup claude-code|codex [--dry-run]
                                      Give an agent memory: brain + MCP + hooks, verified (--remove undoes)
+  setup verify [--json]              Verify brain, round-trip, MCP wiring and hook
   init [--pglite|--supabase|--url]   Create brain (PGLite default, no server)
   init --prefer-postgres [--allow-docker]
                                      Postgres-first install ladder (env URL >
@@ -37,6 +38,8 @@ SETUP
   integrations [subcommand]          Manage integration recipes (senses + reflexes)
   telemetry [status|show|off|anonymous|community|forget|pulse]
                                      Opt-in usage telemetry: off unless you say yes; show prints what is sent
+  usage [summary|sessions|session|timeseries|cache-health|runs|status|ingest|import-alphaclaw|import-claude-code]
+                                     Box-local multi-harness usage, spend, and prompt-cache ledger (~/.gbrain/usage.sqlite)
 
 MEMORY (facts agents recall; MEMORY_VERBS v1)
   remember "<fact>" --entity <slug>  Save a fact the user stated, with --provenance; world-visible
@@ -62,7 +65,7 @@ SEARCH
 
 IMPORT/EXPORT
   import <dir> [--no-embed]          Import markdown directory
-  sync [--repo <path>] [flags]       Git-to-brain incremental sync
+  sync [--source <id>] [flags]       Git-to-brain incremental sync
   sync --watch [--interval N]        Continuous sync (loops until stopped)
                                      See also: autopilot --install (continuous daemon).
   sync --all --missing-path skip     Classify sources whose local_path is absent
@@ -109,7 +112,7 @@ TOOLS
         [--workers N|--concurrency N] [--dry-run] [--json]
   extract links --by-mention [--ner] --source db
   extract timeline --from-meetings [--infer-dates] --source db
-  extract --stale [--source-id ID] [--catch-up] [--dry-run] [--json]
+  extract --stale [--source-id ID] [--limit N] [--catch-up] [--dry-run] [--json]
   extract links --source db --repair-attendance --source-id ID
         [--limit 250] [--after-slug SLUG] [--json]
         Apply: --apply-preview FILE --confirm DIGEST --yes --backup-verified --checkpoint FILE
@@ -135,6 +138,7 @@ TOOLS
         [--budget N] [--check]       file (claude-code | codex | openclaw)
   decide <status|probe|enable|...>   System One decision support (Jev); every slot off by default
   apple-contacts <write|status>      Change Apple Contacts through GBrain Helper; writes off by default
+  works <feeds|add|import|list|...>  Manage first-party published works catalog (alias: published-works)
   memory-proposals list|show|approve|deny  QM's proposed timeline entries and links awaiting your decision
   policy init|show|allow|ask|deny|edit|accept|check  When agents may send, spend, delete or sign up for you (advisory)
   ledger [add|confirm|digest]        What your agents did outside the brain, with evidence and totals
@@ -153,7 +157,7 @@ OPEN LOOPS (Gmail/Calendar/Contacts connector — v0.47)
   rules list|show|approve|check      Standing rules your agents load (also retire)
   household due|add|mark|list        Bills, supplies, birthdays and school dates: what is at risk at home
   core list|show|status|add|remove   Always-loaded core memory (also diff|ack|init|suggest)
-  creds list|remove|export|import    Generic credential vault (redacted output; encrypted bundles)
+  creds list|set|status|remove|export|import  Generic credential vault (redacted output; encrypted bundles)
 
 BRAIN (capture / ideate / explore — v0.37/v0.38)
   capture [content] [--file PATH]    Single entrypoint for getting content into the brain (a page;
@@ -227,11 +231,12 @@ ADMIN
                                      certification, local usage stats + TTHW
   storage status [--repo <path>]     Storage tier status and health
         [--json]                     (git-tracked vs supabase-only)
+  relay <serve|listen|token|canary>  Standalone isolated MCP relay surface (POST /relay/mcp)
   serve                              MCP server (stdio)
-    --surface verbs|starter|full     Tool surface: the 7 memory verbs, the ~20-op
-                                     starter set, or every op (default full).
-                                     On --http this is the per-client CEILING.
-    --advertise verbs|starter|full   List only this surface in tools/list (plus
+    --surface verbs|core|starter|full  Tool surface: 7 memory verbs, 25-tool core
+                                     memory profile (<5K tokens), starter, or full
+                                     (bare serve defaults to full with a warning).
+    --advertise verbs|core|starter|full  List only this surface in tools/list (plus
                                      request_tools); the rest stays callable.
     --access read-only|full          stdio: list and dispatch only read operations
   serve --http [--port N]            HTTP MCP server with OAuth 2.1
