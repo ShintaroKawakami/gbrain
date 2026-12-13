@@ -2,8 +2,8 @@
   "golden": {
     "exitCode": 0,
     "stderr": "",
-    "stdoutBytes": 350630,
-    "stdoutSha256": "348d6b89f33e4ae1a1b8696d2dbe48f2b6e5ee830a45ddfa6494493c24f29395",
+    "stdoutBytes": 352362,
+    "stdoutSha256": "0c3ad5a4351a41120478922e71779402a178bc1b71c378685920eae675c04af0",
     "toolNames": [
       "remember",
       "entity",
@@ -581,7 +581,7 @@
               "type": "boolean"
             },
             "context": {
-              "description": "Applies only with grep (ignored without it): paragraphs of context either side (default 1, max 5).",
+              "description": "Applies only with grep (rejected on CLI/direct calls; ignored over MCP without grep): paragraphs of context either side (default 1, max 5).",
               "type": "number"
             },
             "context_lines": {
@@ -705,6 +705,7 @@
           "force": "boolean?",
           "ingested_via": "string?",
           "reason": "string?",
+          "refuse_lowering": "boolean?",
           "request_id": "string?",
           "slug": "string",
           "source_id": "string?",
@@ -755,6 +756,10 @@
             "reason": {
               "description": "Why this change, one line (max 500 chars); kept in page history.",
               "type": "string"
+            },
+            "refuse_lowering": {
+              "description": "Refuse with trust_lowering_refused if this write would lower the page's trust tier (for example overwriting a user_confirmed or operator_curated page); nothing is written.",
+              "type": "boolean"
             },
             "request_id": {
               "description": "Reuse only to retry.",
@@ -1218,6 +1223,7 @@
           "edits": "array?",
           "expected_revision": "string",
           "reason": "string?",
+          "refuse_lowering": "boolean?",
           "request_id": "string?",
           "section": "object?",
           "slug": "string",
@@ -1260,6 +1266,10 @@
             "reason": {
               "description": "Why this change, one line (max 500 chars); kept in page history.",
               "type": "string"
+            },
+            "refuse_lowering": {
+              "description": "Refuse with trust_lowering_refused if this write would lower the page's trust tier (for example overwriting a user_confirmed or operator_curated page); nothing is written.",
+              "type": "boolean"
             },
             "request_id": {
               "description": "Reuse only to retry.",
@@ -1347,6 +1357,7 @@
         "parameters": {
           "expected_revision": "string?",
           "expected_tail_sha256": "string?",
+          "refuse_lowering": "boolean?",
           "region": "string?",
           "request_id": "string",
           "separator": "string?",
@@ -1365,6 +1376,10 @@
             "expected_tail_sha256": {
               "description": "Append only while the region's last 4096 bytes have this sha256 (get_page body: 'none' tail_sha256).",
               "type": "string"
+            },
+            "refuse_lowering": {
+              "description": "Refuse with trust_lowering_refused if this write would lower the page's trust tier (for example overwriting a user_confirmed or operator_curated page); nothing is written.",
+              "type": "boolean"
             },
             "region": {
               "description": "auto (default): the last non-empty region.",
@@ -1421,6 +1436,7 @@
         "name": "put_pages",
         "parameters": {
           "pages": "array?",
+          "refuse_lowering": "boolean?",
           "request_id": "string",
           "source_id": "string?",
           "wait_ms": "number?"
@@ -1457,6 +1473,10 @@
                     "description": "Why this change, one line (max 500 chars); kept in page history.",
                     "type": "string"
                   },
+                  "refuse_lowering": {
+                    "description": "Refuse with trust_lowering_refused if this write would lower the page's trust tier (for example overwriting a user_confirmed or operator_curated page); nothing is written.",
+                    "type": "boolean"
+                  },
                   "slug": {
                     "description": "Page slug.",
                     "type": "string"
@@ -1469,6 +1489,10 @@
                 "type": "object"
               },
               "type": "array"
+            },
+            "refuse_lowering": {
+              "description": "Default refuse_lowering for pages in this batch that omit it.",
+              "type": "boolean"
             },
             "request_id": {
               "description": "Batch id; reuse only to replay or poll.",
@@ -5710,7 +5734,7 @@
         "scope": "write"
       },
       {
-        "description": "Submit a background job. Remote callers may submit sync, import, lint or lint-fix for their authenticated filesystem source. Other kinds require local CLI or a dedicated operation.",
+        "description": "Submit a background job. Non-idempotent — before retrying after an ambiguous error, inspect list_jobs first. Remote callers may submit sync, import, lint or lint-fix for their authenticated filesystem source (queue is clamped to \"default\" and priority to non-urgent 10). Other kinds require local CLI or a dedicated operation.",
         "idempotent": false,
         "local_only": false,
         "mutating": true,
@@ -5749,11 +5773,11 @@
               "type": "string"
             },
             "priority": {
-              "description": "Priority (0 = highest, default: 0)",
+              "description": "Priority (0 = highest, default: 0; clamped to 10 for remote callers so host priority-0 maintenance is never preempted)",
               "type": "number"
             },
             "queue": {
-              "description": "Queue name (default: \"default\")",
+              "description": "Queue name (default: \"default\"; clamped to \"default\" for remote callers)",
               "type": "string"
             },
             "timeout_ms": {
@@ -8406,7 +8430,7 @@
               "type": "string"
             },
             "question": {
-              "description": "Rank facts by relevance.",
+              "description": "Rank facts and search pages (prose).",
               "type": "string"
             },
             "return_unit": {
