@@ -16,7 +16,6 @@ import type {ActiveTokenGrantField} from './engine-sql/access-credentials.ts';
 import * as purgeSlugStores from './engine-sql/purge-slug-stores.ts';
 import type {OauthClientGrantPersist} from './engine-sql/client-grants.ts';
 import type {OauthTokenInsert} from './engine-sql/access-credentials.ts';
-import type {RelationshipKey} from './link-relationships.ts';
 import * as linkTemporalImpl from './engine-sql/link-temporal.ts';
 import * as trustFenceImpl from './engine-sql/trust-fence.ts';
 import * as fenceProjectionImpl from './engine-sql/fence-projection.ts';
@@ -80,6 +79,18 @@ import * as persistenceAdmissionImpl from './engine-sql/persistence-admission.ts
 import * as fenceRepairRecordsImpl from './engine-sql/fence-repair-records.ts';
 import * as doctorCheckpointsImpl from './engine-sql/doctor-checkpoints.ts';
 import * as fenceCensusImpl from './engine-sql/fence-census.ts';
+import type { RelationshipKey, RelationshipStateWrite } from './link-relationships.ts';
+import * as graduationDrainImpl from './engine-sql/graduation-drain.ts';
+import * as repairAppliesImpl from './engine-sql/repair-applies.ts';
+import * as twinMergeMoves from './engine-sql/twin-merge-moves.ts';
+import * as volunteerEventsImpl from './engine-sql/volunteer-events.ts';
+import type { VolunteerEventInsert } from './engine-sql/volunteer-events.ts';
+import * as graduationCatalog from './engine-sql/graduation-catalog.ts';
+import { backfillChunkVectors, backfillPageVectors, type VectorBackfillOpts } from './search-vector-backfill.ts';
+import { ensureFactsFtsIndex } from './facts/fts-index.ts';
+import * as chatUsageImpl from './engine-sql/chat-usage.ts';
+import * as doctorFactsTrustImpl from './engine-sql/doctor-facts-trust.ts';
+import * as doctorSourcesImpl from './engine-sql/doctor-sources.ts';
 import { tryAcquirePoolLongHold, PoolCapacityError } from './pool-budget.ts';
 import { capabilitiesForEngineKind, type EngineCapabilities } from './engine-capabilities.ts';
 import { assertReservedConfigWrite, BULK_CONFIG_EXCLUDED_WHERE, noteRequestConfigWrite, requestConfigRows, requestConfigValue } from './config-snapshot.ts';
@@ -151,7 +162,7 @@ import type {
   DomainBankSampleOpts, CorpusSampleOpts, DomainBankRow,
 } from './types.ts';
 import { DREAM_VERDICT_TTL_SECONDS, clampSearchLimit, type CycleLockFilter, type TransactionOptions } from './engine.ts';
-import { transactionAborted, withTransactionAbort, type Discardable } from './postgres-engine/transaction-abort.ts';
+import { runReservedSession, transactionAborted, withTransactionAbort, type AbortableReservedHandle, type Discardable } from './postgres-engine/transaction-abort.ts';
 import { rlsScopeBindingEnabled as isRlsScopeBindingEnabled } from './postgres-engine/rls-scope-binding.ts';
 import { readWriteTransactions, retryReadOnlyAutocommit } from './postgres-engine/read-write-transactions.ts';
 import { searchLimitCap } from './search/eval-pool-depth.ts';
@@ -290,7 +301,6 @@ import * as titlesImpl from './engine-sql/titles.ts';
 import * as keywordPagesImpl from './engine-sql/keyword-pages.ts';
 import type { CjkKeywordCtx } from './search/cjk-keyword-sql.ts';
 import { postgresExecutor, type RunUnsafeOpts } from './engine-sql/dialect-postgres.ts';
-
 /**
  * #6278: how long a cancelled statement may stay unsettled after its cancel request before the reserved
  * connection is discarded to settle it client-side. A transaction-mode pooler (Supavisor :6543) may not
@@ -322,6 +332,9 @@ import * as cliReadsImpl from './engine-sql/cli-reads-import.ts';
 import * as worktreeClaimImpl from './engine-sql/worktree-claim.ts';
 import type { WorktreeClaimStore } from './engine-sql/worktree-claim.ts';
 import * as writerAdminImpl from './engine-sql/writer-admin.ts';
+import * as chronicleLedger from './engine-sql/chronicle-ledger.ts';
+import * as chronicleExecutorImpl from './engine-sql/chronicle-executor.ts';
+import * as chronicleReadsImpl from './engine-sql/chronicle-reads.ts';
 import type { WriterAdminStateOptions, WriterAdminStore } from './engine-sql/writer-admin.ts';
 import * as writerReleaseImpl from './engine-sql/writer-release.ts';
 import type { CounterColumn } from './engine-sql/writer-release.ts';
@@ -371,11 +384,9 @@ import * as accessTokens from './engine-sql/access-tokens.ts';
 import type { OauthClientGrantInsert, OauthTokenRung, TokenByHashCaller } from './engine-sql/access-credentials.ts';
 import type { ScopeSourceLock } from './engine-sql/access-credentials.ts';
 import * as trustScan from './engine-sql/trust-scan.ts';
-
 function escapeSqlStringLiteral(value: string): string {
   return value.replace(/'/g, "''");
 }
-
 export function getPostgresSchema(
   dims: number = DEFAULT_EMBEDDING_DIMENSIONS,
   model: string = DEFAULT_EMBEDDING_MODEL,
@@ -390,7 +401,6 @@ export function getPostgresSchema(
     .replace(/'text-embedding-3-large'/g, `'${sanitizedModel}'`)
     .replace(/\('embedding_dimensions', '1536'\)/g, `('embedding_dimensions', '${parsedDims}')`);
 }
-
 // CONNECTION_ERROR_PATTERNS / isConnectionError were used by the per-call
 // executeRaw retry that #406 originally shipped. Eng-review D3 dropped that
 // retry as unsound (regex idempotence-boundary doesn't hold for writable
@@ -400,9 +410,12 @@ export function getPostgresSchema(
 // helper so the regression-against-future-reintroduction guard still works.
 // See TODOS.md item: "err.code-based connection-error matching" for the
 // follow-up that will reintroduce a typed retry mechanism.
-
 /** Runs `fn` unless the request's signal already fired, as `executeRaw` and `decideRead` do (GBRA-156): an aborted request sends no statement. */
 async function whenNotAborted<T>(fn: () => Promise<T>): Promise<T> { throwIfRequestAborted(); return fn(); }
+function markCallerCancelled(err: unknown): void {
+  if (!err || typeof err !== 'object') return;
+  try { Object.defineProperty(err, Symbol.for('gbrain.callerCancelled'), { value: true, configurable: true }); } catch { /* frozen error */ }
+}
 const DISCONNECT_EPOCH = Symbol('disconnectEpoch'); const disconnectEpochOf = (e: PostgresEngine) => (e as unknown as Record<symbol, number | undefined>)[DISCONNECT_EPOCH] ?? 0; const bumpDisconnectEpoch = (e: PostgresEngine) => { (e as unknown as Record<symbol, number>)[DISCONNECT_EPOCH] = disconnectEpochOf(e) + 1; };
 export class PostgresEngine implements BrainEngine {
   readonly [ENGINE_ROOT]: object = this;
@@ -417,12 +430,10 @@ export class PostgresEngine implements BrainEngine {
   readonly capabilities: EngineCapabilities = capabilitiesForEngineKind('postgres');
   private readonly _beforeDisconnect = new Set<() => Promise<void>>();
   private _disconnectPromise: Promise<void> | null = null;
-
   registerBeforeDisconnect(stop: () => Promise<void>): () => void {
     this._beforeDisconnect.add(stop);
     return () => { this._beforeDisconnect.delete(stop); };
   }
-
   private _sql: ReturnType<typeof postgres> | null = null;
   /** Saved config for reconnection. */
   private _savedConfig: (EngineConfig & { poolSize?: number; parentConnectionManager?: ConnectionManager }) | null = null;
@@ -462,7 +473,6 @@ export class PostgresEngine implements BrainEngine {
    * db.disconnect() and clobber the unrelated module-level connection.
    */
   private _connectionStyle: 'instance' | 'module' | null = null;
-
   /**
    * v0.30.1 (Fix 1 + X1 + T5): instance-owned ConnectionManager.
    * - INSTANCE-owned: each PostgresEngine constructs its own.
@@ -475,7 +485,6 @@ export class PostgresEngine implements BrainEngine {
    * check uses it; runMigrations() uses ddl().
    */
   connectionManager: ConnectionManager | null = null;
-
   // Instance connection (for workers) or fall back to module global (backward compat)
   /** The database URL this engine connected with; the warm CLI socket binds its identity to it (src/core/cli-socket/server.ts). */
   get connectedDatabaseUrl(): string | undefined { return this._savedConfig?.database_url; }
@@ -499,7 +508,6 @@ export class PostgresEngine implements BrainEngine {
     }
     return db.getConnection();
   }
-
   /**
    * Engine-sql executor over the CURRENT connection (EO1): a fresh adapter on
    * every access, never stored, so a transaction clone (whose `sql` getter
@@ -508,7 +516,6 @@ export class PostgresEngine implements BrainEngine {
   private get engineSql(): SqlExecutor {
     return this.engineSqlOn(this.sql);
   }
-
   /** engineSql whose statements a read-only session default refused (25006) run once more in BEGIN READ WRITE, as executeRaw's do (#7183). */
   private get autocommitSql(): SqlExecutor {
     return postgresExecutor(this.sql, {
@@ -516,7 +523,6 @@ export class PostgresEngine implements BrainEngine {
       gauge: this.checkoutGauge,
     });
   }
-
   /** Executor over a handle the engine yielded (e.g. `withScopedReadTransaction`'s `tx`). */
   private engineSqlOn(conn: ReturnType<typeof postgres>): SqlExecutor {
     return postgresExecutor(conn, {
@@ -524,7 +530,6 @@ export class PostgresEngine implements BrainEngine {
       gauge: this.checkoutGauge,
     });
   }
-
   // Source-scope binding for Postgres RLS — opt-in via env var.
   //
   // When `GBRAIN_RLS_SCOPE_BINDING` is set to `1` / `true`, source-scoped
@@ -562,7 +567,6 @@ export class PostgresEngine implements BrainEngine {
   private get rlsScopeBindingEnabled(): boolean {
     return isRlsScopeBindingEnabled();
   }
-
   private async withScopedReadTransaction<T>(
     sourceIds: string[] | undefined,
     sourceId: string | undefined,
@@ -570,9 +574,10 @@ export class PostgresEngine implements BrainEngine {
     opts?: { alwaysTransaction?: boolean; jitOff?: boolean; settings?: SearchSettings | (() => SearchSettings) },
   ): Promise<T> {
     const deadlineAt = this._pageTransaction ? undefined : readDeadline();
-    const signal = this._pageTransaction ? undefined : (readDeadlineSignal() && requestSignal() ? AbortSignal.any([readDeadlineSignal()!, requestSignal()!]) : readDeadlineSignal() ?? requestSignal());
-    // Flag off + no pre-existing transaction need: call through on the shared pool; under a read deadline take its reserved transaction.
-    if (deadlineAt !== undefined && !this.rlsScopeBindingEnabled) return await runDeadlineRead(this.sql, deadlineAt, tx => withSearchSettings(tx, false, deadlineReadSettings(opts, deadlineAt), () => callback(tx)), this.checkoutGauge, cancelSettleMs(), signal);
+    const rdSignal = this._pageTransaction ? undefined : readDeadlineSignal();
+    const signal = this._pageTransaction ? undefined : (rdSignal && requestSignal() ? AbortSignal.any([rdSignal, requestSignal()!]) : rdSignal ?? requestSignal());
+    // Flag off + no pre-existing transaction need: call through on the shared pool; under a read deadline or explicit read signal take its reserved transaction.
+    if ((deadlineAt !== undefined || rdSignal) && !this.rlsScopeBindingEnabled) return await runDeadlineRead(this.sql, deadlineAt, tx => withSearchSettings(tx, false, deadlineAt !== undefined ? deadlineReadSettings(opts, deadlineAt) : { ...(opts?.jitOff ? SEARCH_JIT_OFF : {}), ...(typeof opts?.settings === 'function' ? opts.settings() : opts?.settings) }, () => callback(tx)), this.checkoutGauge, cancelSettleMs(), signal);
     if (!this.rlsScopeBindingEnabled && !opts?.alwaysTransaction) {
       return await callback(this.sql);
     }
@@ -585,7 +590,6 @@ export class PostgresEngine implements BrainEngine {
     };
     return signal || deadlineAt !== undefined ? runDeadlineRead(this.sql, deadlineAt, runScoped, this.checkoutGauge, cancelSettleMs(), signal) : this.readTransaction(runScoped);
   }
-
   /**
    * A typed read that master issued through `executeRaw`, which a preparer's bounded view (persistence/bounded-reads.ts)
    * ended on the server at the claim's deadline. Under `withReadDeadline` it runs as `withScopedReadTransaction`'s
@@ -595,15 +599,14 @@ export class PostgresEngine implements BrainEngine {
   private preparationRead<T>(fn: (exec: SqlExecutor) => Promise<T>, unbounded?: boolean): Promise<T> {
     try { throwIfRequestAborted(); } catch (error) { return Promise.reject(error); } // a cancelled request reserves no connection and sends no BEGIN, as executeRaw refused it (R2)
     const deadlineAt = this._pageTransaction || unbounded ? undefined : readDeadline();
-    if (deadlineAt === undefined) return fn(refuseWrites(refuseAborted(this.autocommitSql))); // before every statement, as executeRaw refused an aborted request
-    return runDeadlineRead(this.sql, deadlineAt, tx => fn(refuseWrites(refuseAborted(this.engineSqlOn(tx)))), this.checkoutGauge, cancelSettleMs(), readDeadlineSignal());
+    const rdSignal = this._pageTransaction || unbounded ? undefined : readDeadlineSignal();
+    if (deadlineAt === undefined && !rdSignal) return fn(refuseWrites(refuseAborted(this.autocommitSql))); // before every statement, as executeRaw refused an aborted request
+    return runDeadlineRead(this.sql, deadlineAt, tx => fn(refuseWrites(refuseAborted(this.engineSqlOn(tx)))), this.checkoutGauge, cancelSettleMs(), rdSignal);
   }
-
   /** A typed read master ran on `engineSql`: still so, or `preparationRead` under a read deadline. */
   private engineSqlRead<T>(fn: (exec: SqlExecutor) => Promise<T>): Promise<T> {
-    return this._pageTransaction || readDeadline() === undefined ? fn(refuseWrites(refuseAborted(this.engineSql))) : this.preparationRead(fn);
+    return this._pageTransaction || (readDeadline() === undefined && !readDeadlineSignal()) ? fn(refuseWrites(refuseAborted(this.engineSql))) : this.preparationRead(fn);
   }
-
   listHeldFenceCells(keys: readonly cliReadsOpsImpl.HeldFenceCellKey[]) { return cliReadsOpsImpl.listHeldFenceCells(this.executeRaw.bind(this), keys); }
   readFenceOverlayRows(page: { sourceId: string; slug: string }, incoming: readonly cliReadsOpsImpl.FenceOverlayIncomingRow[], opts: { hideHeld: boolean }) { return this.ownRawRead(raw => cliReadsOpsImpl.readFenceOverlayRows(raw.executeRaw.bind(raw), page, incoming, opts)); } // a preparation's read: ends at its deadline (TYPED_PREPARATION_READS)
   readLiveStoredBody(sourceId: string, slug: string, lock = false) { return lock ? factsCycleImpl.readLiveStoredBody(this.executeRaw.bind(this), sourceId, slug, lock) : this.ownRawRead(raw => factsCycleImpl.readLiveStoredBody(raw.executeRaw.bind(raw), sourceId, slug, lock)); } // a locking read keeps the caller's transaction; the plain read ends at a preparation's deadline
@@ -723,14 +726,12 @@ export class PostgresEngine implements BrainEngine {
   private async engineRead<T>(fn: (exec: ReturnType<typeof unscopedExecutor>) => Promise<T>): Promise<T> { throwIfRequestAborted(); return this.preparationRead(exec => fn(unscopedExecutor(abortGuarded(exec), 'N3 typed read: master engine.executeRaw, unscoped (it refused an aborted request and kept its deadline)'))); } // master's executeRaw reads: refuse an aborted request (GBRA-156); end at a doctor deadline or preparation clock (BOUNDED_TYPED_READS, TYPED_PREPARATION_READS)
   /** A typed read master ran through this engine's executeRaw (a statement fault a test injects reaches it): still so, or `preparationRead` under a read deadline. */
   private ownRawRead<T>(fn: (exec: Pick<BrainEngine, 'executeRaw'>) => Promise<T>): Promise<T> {
-    return this._pageTransaction || readDeadline() === undefined ? fn(refuseRawWrites(this)) : this.preparationRead(fn);
+    return this._pageTransaction || (readDeadline() === undefined && !readDeadlineSignal()) ? fn(refuseRawWrites(this)) : this.preparationRead(fn);
   }
-
   /** An unscoped read in its own transaction with JIT off (search-settings.ts); a savepoint inside a caller's transaction. */
   private jitOffRead<T>(callback: (tx: ReturnType<typeof postgres>) => Promise<T>): Promise<T> {
     return this.readTransaction(tx => withSearchJitOff(tx, this._pageTransaction, () => callback(tx)));
   }
-
   /**
    * GBRA-156: a top-level read transaction opens `BEGIN READ ONLY` (a write inside it fails, never commits) and answers when its read returns, without waiting for COMMIT's round trip.
    * The driver keeps the connection reserved, and the gauge counts it, until COMMIT settles; a failed COMMIT cannot
@@ -749,7 +750,6 @@ export class PostgresEngine implements BrainEngine {
       }, { pipelineEarly: isPipelinableSearchRead, readOnly: true }).catch(error => { if (!answered) reject(error); });
     });
   }
-
   // Lifecycle
   async connect(config: EngineConfig & { poolSize?: number; parentConnectionManager?: ConnectionManager }): Promise<void> {
     this.vectorIterativeScan = undefined;
@@ -798,7 +798,6 @@ export class PostgresEngine implements BrainEngine {
       try { await db.checkPoolAndLoadSharedTypes(pool, url, { persisted: !embedded }); await db.setSessionDefaults(pool); }
       catch (e: unknown) { if (this._sql === pool) { this._sql = null; await db.endFailedPool(pool); } throw (await postgresSecurityConnectError(url, e, instanceOpts)) ?? e; }
       if (this._sql !== pool || disconnectEpochOf(this) !== connectEpoch) { if (this._sql === pool) { this._sql = null; await db.endFailedPool(pool); } throw Object.assign(new Error('Database engine disconnected during connect'), { code: 'CONNECTION_ENDED' }); } this._connectionStyle = 'instance';
-
       // v0.30.1: instance-owned ConnectionManager wraps the read pool we just
       // built. Parent inheritance (T5/X1): worker engines pass their parent's
       // manager so kill-switch state and direct pool are shared.
@@ -1056,9 +1055,11 @@ export class PostgresEngine implements BrainEngine {
     try {
       // GBRA-156: the pool's begin takes `first`; a nested transaction's begin (a savepoint) takes only the callback.
       const mode = opts?.readOnly ? { mode: 'read only' } : {};
+      const sig = opts?.signal ? { signal: opts.signal } : {};
       const begin = (run: (handle: unknown) => Promise<unknown>) => this._pageTransaction ? conn.begin(run)
-        : opts?.pipelineEarly ? conn.begin({ ...mode, early: opts.pipelineEarly }, run)
-        : opts?.pipelineFirst ? conn.begin({ ...mode, first: opts.pipelineFirst }, run)
+        : opts?.pipelineEarly ? conn.begin({ ...mode, ...sig, early: opts.pipelineEarly }, run)
+        : opts?.pipelineFirst ? conn.begin({ ...mode, ...sig, first: opts.pipelineFirst }, run)
+        : opts?.signal ? conn.begin({ ...mode, ...sig }, run)
         : opts?.readOnly ? conn.begin('read only', run) : conn.begin(run);
       return await holdSearchConnection(() => withCommitChecks(checks => withTransactionAbort(opts?.signal, attach => withHeldPageKeys(this._pageTransaction ? this._heldPageKeys : null, held => begin(async (handle) => {
         attach(handle as Discardable);
@@ -1080,7 +1081,9 @@ export class PostgresEngine implements BrainEngine {
   }
 
   /** Long holds share a budget across every engine that uses the same physical pool. */
-  async withReservedConnection<T>(fn: (conn: ReservedConnection) => Promise<T>, opts?: { route?: 'ordinary'; selfContained?: boolean }): Promise<T> {
+  async withReservedConnection<T>(fn: (conn: ReservedConnection) => Promise<T>, opts?: { route?: 'ordinary'; selfContained?: boolean; signal?: AbortSignal }): Promise<T> {
+    const sessionSignal = opts?.signal;
+    if (sessionSignal?.aborted) throw new DOMException('aborted', 'AbortError');
     let pool = this.sql;
     let releasePermit: (() => void) | null = null;
     if (!this._pageTransaction && opts?.route !== 'ordinary' && this.connectionManager?.isDualPoolActive()) {
@@ -1099,7 +1102,9 @@ export class PostgresEngine implements BrainEngine {
     this.checkoutGauge.acquire('reserved');
     let reserved: Awaited<ReturnType<typeof pool.reserve>>;
     try {
-      reserved = await pool.reserve();
+      reserved = sessionSignal
+        ? await reserveWithCancellation(reserveOpts => pool.reserve(reserveOpts), sessionSignal)
+        : await pool.reserve();
     } catch (e) {
       this.checkoutGauge.release('reserved');
       releasePermit();
@@ -1107,33 +1112,12 @@ export class PostgresEngine implements BrainEngine {
     }
     this.checkoutGauge.checkedOut();
     try {
-      const conn: ReservedConnection = {
-        async executeRaw<R = Record<string, unknown>>(
-          query: string,
-          params?: unknown[],
-          opts?: { signal?: AbortSignal; prepare?: boolean },
-        ): Promise<R[]> {
-          // ReservedConnection.executeRaw doesn't wire AbortSignal today (migrations and cycle-lock writes
-          // don't want cancellation); opts.signal is ignored. GBRA-75 w9: `prepare` names a parameterized
-          // statement (bounded read sessions); postgres.js ANDs it with the connection option, as runUnsafe does.
-          // Without it the statement stays unnamed, as before.
-          void opts;
-          const rows = params === undefined
-            ? await reserved.unsafe(query)
-            : await reserved.unsafe(query, params as Parameters<typeof reserved.unsafe>[1], { prepare: opts?.prepare === true });
-          return rows as unknown as R[];
-        },
-      };
-      return await fn(Object.assign(conn, { transaction: <R>(run: (engine: BrainEngine) => Promise<R>, opts?: TransactionOptions) => this.transactionOn(reservedTransactions(reserved), run, opts) } satisfies ReservedTransactions));
+      return await runReservedSession(
+        reserved as unknown as AbortableReservedHandle,
+        executeRaw => fn(Object.assign({ executeRaw } satisfies ReservedConnection, { transaction: <R>(run: (engine: BrainEngine) => Promise<R>, txOpts?: TransactionOptions) => this.transactionOn(reservedTransactions(reserved), run, txOpts) } satisfies ReservedTransactions)),
+        { signal: sessionSignal, cancelSettleMs },
+      );
     } finally {
-      // Counter/gauge decrements run regardless of release() throwing
-      // (double-release or socket error must not permanently leak a permit
-      // of the small direct-reserve budget — data-migration review).
-      try {
-        reserved.release();
-      } catch {
-        // best-effort; the pool's own lifecycle handles a broken reservation
-      }
       this.checkoutGauge.release('reserved');
       releasePermit();
     }
@@ -1453,7 +1437,7 @@ export class PostgresEngine implements BrainEngine {
   readFolderAccess(readers: readonly string[]) { return this.ownRawRead(exec => accessControlImpl.readFolderAccess(exec, readers)); }
   readMayActFor(via: MayActForVia, key: string): Promise<string[] | string | null> { return this.ownRawRead(raw => accessControlImpl.readMayActFor(raw, via, key)); }
   readAudiencePrincipals(memberIds: readonly string[], groupIds: readonly string[]): Promise<AudiencePrincipalRows> { return this.ownRawRead(raw => accessControlImpl.readAudiencePrincipals(raw, memberIds, groupIds)); }
-  readAccessMembers(by: AccessMemberLookup): Promise<AccessMemberRow[]> { return accessControlImpl.readAccessMembers(this, by); }
+  readAccessMembers(by: AccessMemberLookup): Promise<AccessMemberRow[]> { return this.ownRawRead(exec => accessControlImpl.readAccessMembers(exec, by)); } // a preparation's read: ends at its deadline (TYPED_PREPARATION_READS)
   readScopeSourceConfigs(ids: readonly string[], lock?: ScopeSourceLock) { return this.ownRawRead(raw => accessCredentials.readScopeSourceConfigs(raw, ids, lock)); }
   storeSegmentDerivationsIfLive(pageId: number, generation: number, rows: readonly segmentDeriveStoreImpl.SegmentDerivationStoreRow[]) { return segmentDeriveStoreImpl.storeSegmentDerivationsIfLive(this, pageId, generation, rows); }
   readOwnerOnlySourcesPresent() { return this.preparationRead(exec => sourcesImpl.readOwnerOnlySourcesPresent(unscopedExecutor(refuseAborted(exec), 'sources: the owner-only check read it unscoped through executeRaw'), ownerOnlyLineageReadable(this))); }
@@ -3399,8 +3383,9 @@ export class PostgresEngine implements BrainEngine {
   private configRead<T>(run: (sql: ReturnType<typeof postgres>) => Promise<T>): Promise<T> {
     throwIfRequestAborted(); // a cancelled request starts no config read, as executeRaw refused it (R2)
     const deadlineAt = this._pageTransaction ? undefined : readDeadline();
-    if (deadlineAt === undefined) return this.connRetry(() => { throwIfRequestAborted(); return run(this.sql); }); // every attempt: a request that aborts during the reconnect sends no retry
-    return runDeadlineRead(this.sql, deadlineAt, run, this.checkoutGauge, cancelSettleMs(), readDeadlineSignal());
+    const rdSignal = this._pageTransaction ? undefined : readDeadlineSignal();
+    if (deadlineAt === undefined && !rdSignal) return this.connRetry(() => { throwIfRequestAborted(); return run(this.sql); }); // every attempt: a request that aborts during the reconnect sends no retry
+    return runDeadlineRead(this.sql, deadlineAt, run, this.checkoutGauge, cancelSettleMs(), rdSignal);
   }
 
   async setConfig(key: string, value: string): Promise<void> {
@@ -3565,11 +3550,12 @@ export class PostgresEngine implements BrainEngine {
     params?: unknown[],
     opts?: RunUnsafeOpts,
   ): Promise<T[]> {
-    if (opts?.signal?.aborted) {
+    const signal = opts?.signal;
+    if (signal?.aborted) {
       throw new DOMException('aborted', 'AbortError');
     }
-    return holdSearchConnection(async () => {
-      const signal = opts?.signal;
+    let cancelledBySignal = false;
+    const run = holdSearchConnection(async () => {
       let reserved: postgres.ReservedSql | undefined;
       let pending: ReturnType<typeof conn.unsafe> | undefined;
       let cancellation: Promise<void> | undefined;
@@ -3600,6 +3586,7 @@ export class PostgresEngine implements BrainEngine {
       }
       function onAbort() {
         if (!pending || cancellation) return;
+        cancelledBySignal = true;
         // #6278: a transaction-mode pooler may swallow the cancel request and leave the backend in ClientRead,
         // so the statement never settles on its own. Past the settle window the reserved connection is
         // discarded, which rejects the statement client-side (CONNECTION_DESTROYED) and frees the awaiting caller.
@@ -3613,6 +3600,7 @@ export class PostgresEngine implements BrainEngine {
         catch { retired = true; }
       }
     });
+    return signal ? run.then(undefined, (err: unknown) => { if (cancelledBySignal) markCallerCancelled(err); throw err; }) : run;
   }
 
   async executeRaw<T = Record<string, unknown>>(
@@ -3721,22 +3709,7 @@ export class PostgresEngine implements BrainEngine {
   readOldestWaitingAge(queue: string, opts?: { signal?: AbortSignal }) { return this.engineRead(exec => jobsHealth.readOldestWaitingAge(exec, queue, opts)); }
   listStuckActiveJobsByName() { return this.engineRead(exec => jobsHealth.listStuckActiveJobsByName(exec)); }
   readOauthClient(clientId: string) { return this.ownRawRead(exec => oauthClients.readOauthClient(exec, clientId)); }
-  async readLivePageIdBySlug(slug: string, sourceId: string) { return takesReads.readLivePageIdBySlug(this, slug, sourceId); }
-  async findTakeId(pageId: number, rowNum: number) { return takesReads.findTakeId(this, pageId, rowNum); }
   async listCorePageRows(spec: trustTierReads.CorePageRowSpec) { return this.ownRawRead(exec => trustTierReads.listCorePageRows(exec, spec)); }
-  async listTrustScanRows(spec: trustTierReads.TrustScanRowSpec) { return trustTierReads.listTrustScanRows(this, spec); }
-  async countUnscannedTrustRows(spec: trustTierReads.UnscannedTrustSpec) { return trustTierReads.countUnscannedTrustRows(this, spec); }
-  async readTrustScanCursor() { return trustScan.readTrustScanCursor(this); }
-  async writeTrustScanCursor(completedKeys: readonly unknown[]) { return trustScan.writeTrustScanCursor(this, completedKeys); }
-  async listClaimPendingSourceIds() { return trustScan.listClaimPendingSourceIds(this); }
-  async readTrustScanCeilings() { return trustScan.readTrustScanCeilings(this); }
-  async readBeliefHistoryRows(spec: trustTierReads.BeliefHistoryRowQuery) { return trustTierReads.readBeliefHistoryRows(this, spec); }
-  async listVisibleBeliefLifetimes(lifetimes: readonly string[]) { return trustTierReads.listVisibleBeliefLifetimes(this, lifetimes); }
-  async listVersionTrustTiers(ids: readonly number[]) { return trustTierReads.listVersionTrustTiers(this, ids); }
-  async listVersionReasonWriters(ids: readonly number[]) { return trustTierReads.listVersionReasonWriters(this, ids); }
-  async listPageRefsByIds(ids: readonly number[]) { return trustTierReads.listPageRefsByIds(this, ids); }
-  async listPageTrustTiersByKey(refs: readonly trustTierReads.PageKeyRef[]) { return trustTierReads.listPageTrustTiersByKey(this, refs); }
-  async lockLivePagesByKey(refs: readonly trustTierReads.PageKeyRef[]) { return trustTierReads.lockLivePagesByKey(this, refs); }
   async listValidTimeIdentities(spec: trustTierReads.ValidTimeIdentitySpec) { return trustTierReads.listValidTimeIdentities(this, spec); }
   async pickValidTimeEdition(spec: trustTierReads.ValidTimePickSpec) { return trustTierReads.pickValidTimeEdition(this, spec); }
   async listAmendmentsNotApplied(spec: trustTierReads.AmendmentsNotAppliedSpec) { return trustTierReads.listAmendmentsNotApplied(this, spec); }
@@ -3914,7 +3887,24 @@ export class PostgresEngine implements BrainEngine {
   async applyDecideReviewQueue(op: decideProposals.ReviewQueueOp) { return decideProposals.applyDecideReviewQueue(this, op); }
   async listDueDecideSweepDeferred(sourceId: string, limit: number) { return decideProposals.listDueDecideSweepDeferred(this, sourceId, limit); }
   async applyDecideSweepDeferred(sourceId: string, op: decideProposals.SweepDeferredOp) { return decideProposals.applyDecideSweepDeferred(this, sourceId, op); }
+
 }
 import { PostgresFacadeMembers } from './postgres-engine/facade-members.ts';
 export interface PostgresEngine extends Pick<PostgresFacadeMembers, keyof PostgresFacadeMembers> {}
 Object.defineProperties(PostgresEngine.prototype, Object.fromEntries(Object.entries(Object.getOwnPropertyDescriptors(PostgresFacadeMembers.prototype)).filter(([name]) => name !== 'constructor')));
+
+// Preserve the engine receiver through the established facade descriptor pattern.
+import { Part6aPostgresMembers } from './engine-sql/part6a-postgres-facade.ts';
+export interface PostgresEngine extends Pick<Part6aPostgresMembers, 'probePageTypes' | 'readLongPageSizes' | 'listMalformedReaderPages' | 'listUnknownReaders' | 'listRecentReaderNarrowings' | 'listGuestSourceRows' | 'listCheckoutRoots' | 'listPendingRoster' | 'countDefaultSourceFiles' | 'listAdoptedSkillPackSourceIds' | 'listTrustClaimTargets' | 'listPageAccessKeys' | 'moveTwinRelationships' | 'insertVolunteerEvents' | 'readVolunteerUsage' | 'deleteVolunteerEventsOlderThan' | 'listStaleSyncSourceIds' | 'readSoleSourceId' | 'lockAllSourceRows' | 'readSourceChunkerVersion' | 'setSourceChunkerVersion' | 'writeSourceUpstreamObservation' | 'hasOAuthBoundSourceColumn' | 'listDanglingOAuthClients' | 'listAttendedOriginSlugs' | 'linkRelationshipKeysForPages' | 'staleLinkRelationshipKeys' | 'removeManualLinkTransitions' | 'edgeValidityCounts' | 'listPageStatusByRef' | 'readPageReferenceDate' | 'replaceSearchVectorTriggerFunction' | 'backfillSearchVectors' | 'ensureFactsKeywordIndex' | 'logChatUsage' | 'countOffGridTakeWeights' | 'listTakeRowsForPage' | 'listHeldFenceTakeRows' | 'readTakeRowTrust' | 'setTakeSupersededBy' | 'listCatalogForeignKeys' | 'countZeroWeightWithTakes' | 'readDoctorSources' | 'recordHeldGenerationRow' | 'renameSource' | 'advanceSourceCommit' | 'writeLinkRelationshipState' | 'writeManualLinkTransitions'> {}
+
+Object.defineProperties(PostgresEngine.prototype, Object.fromEntries(Object.entries(Object.getOwnPropertyDescriptors(Part6aPostgresMembers.prototype)).filter(([name]) => name !== 'constructor')));
+import { PostgresChatUsageFacadeMembers } from './postgres-engine/chat-usage-facade-members.ts';
+export interface PostgresEngine extends Pick<PostgresChatUsageFacadeMembers, keyof PostgresChatUsageFacadeMembers> {}
+Object.defineProperties(PostgresEngine.prototype, Object.fromEntries(Object.entries(Object.getOwnPropertyDescriptors(PostgresChatUsageFacadeMembers.prototype)).filter(([name]) => name !== 'constructor')));
+
+import { Part7FactsSqlMembers } from './engine-sql/part7-facts-facade.ts';
+import type { Part7FactsMembers } from './engine-members/part7-facts.ts';
+import { Track2RepairSqlFacade } from './engine-sql/track2-repair-facade.ts';
+import type { RepairTrack2Members } from './engine-members/track2-repair.ts';
+export interface PostgresEngine extends Part7FactsMembers, RepairTrack2Members {}
+for (const facade of [Track2RepairSqlFacade, Part7FactsSqlMembers]) Object.defineProperties(PostgresEngine.prototype, Object.fromEntries(Object.entries(Object.getOwnPropertyDescriptors(facade.prototype)).filter(([name]) => name !== 'constructor')));

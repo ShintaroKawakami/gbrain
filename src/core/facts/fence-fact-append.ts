@@ -63,7 +63,6 @@ import { fenceRowOf, withHeldFactsFence, type FenceRowInput } from './unfenced-f
 import { rewriteVersionBodies } from './purge.ts';
 import { carriesClaimSql, claimNeedles } from './purge-verify.ts';
 import { withdrawnFact } from './withdrawal-overlay.ts';
-import { pruneHoldingPageVersions } from '../page-state/versions.ts';
 
 /**
  * @internal The forced probe of the segmented remember cost test (test/large-pages/remember-cost.test.ts): every fence
@@ -158,8 +157,8 @@ export async function prepareFenceFactCreate(engine: BrainEngine, row: WriteRequ
   input: { fact: NewFact & { valid_from: Date | null }; pendingTier: TrustTier; frontmatter: string; heading: string; storedVisibility?: string; multiPageTargets?: boolean }, signal?: AbortSignal): Promise<FenceFactAppend> {
   refuseRuleFactTarget(row.slug, input.fact.entity_slug);
   const page = { sourceId: row.source_id, slug: row.slug };
-  const [indexedMax] = await engine.executeRaw<{ n: number }>('SELECT COALESCE(MAX(row_num),0)::int AS n FROM facts WHERE source_id=$1 AND source_markdown_slug=$2', [row.source_id, row.slug]);
-  const rowNum = (indexedMax?.n ?? 0) + 1;
+  const indexedMax = await engine.maxFenceRowNum(row.source_id, row.slug);
+  const rowNum = indexedMax + 1;
   const { expected_revision: _ignored, ...intent } = row.intent ?? {};
   const content = `${input.frontmatter}\n${upsertFactRow(`${input.heading}\n`, fenceCellFor(input.fact, rowNum, row.slug)).body}`;
   const prepared = await withPendingFenceRows({ ...page, rowNums: [rowNum], tier: input.pendingTier },
@@ -216,11 +215,11 @@ export async function prepareFenceFactAppend(engine: BrainEngine, row: WriteRequ
   const fencesNormalized = target.fixes.length ? { fences_normalized: pageFencesNormalized({ sourceId: row.source_id, slug: row.slug, fixes: target.fixes,
     writer: row.principal_kind, path: snapshot?.page.source_path ?? null, remote: row.authority.remote }) } : {};
   // #6696 C9: a facts row the fence does not hold (extraction, a hand edit) still owns its row_num, so the new row numbers past both.
-  const [indexedMax] = await engine.executeRaw<{ n: number }>('SELECT COALESCE(MAX(row_num),0)::int AS n FROM facts WHERE source_id=$1 AND source_markdown_slug=$2', [row.source_id, row.slug]);
+  const indexedMax = await engine.maxFenceRowNum(row.source_id, row.slug);
   // #6686: the fence is edited in the section it lives in (a lone timeline fence stays below the sentinel); the other section is kept byte for byte.
   const section = factsFenceSection(target.page);
   const fenced = { compiled_truth: target.page.compiled_truth, timeline: target.page.timeline ?? '' };
-  const rowNum = Math.max(indexedMax?.n ?? 0, ...[fenced.compiled_truth, fenced.timeline].flatMap(text => parseFactsFenceFor(text, page).facts.map(f => f.rowNum))) + 1;
+  const rowNum = Math.max(indexedMax, ...[fenced.compiled_truth, fenced.timeline].flatMap(text => parseFactsFenceFor(text, page).facts.map(f => f.rowNum))) + 1;
   const cell = fenceCellFor(fact, rowNum, row.slug);
   const unfenced = snapshot ? (await withHeldFactsFence(engine, row.source_id, row.slug, fenced))[section] : fenced[section];
   // #6385 R12: an entity fence that does not parse cleanly refuses typed instead of losing the rows it skipped.
@@ -274,7 +273,7 @@ export async function prepareFenceFactAppend(engine: BrainEngine, row: WriteRequ
   return { prepared, rowNum, fencesNormalized, apply: async tx => {
     const pageReceipt = await withPageTierKept(tx, page, () => prepared.apply(tx));
     if (clearHold && !prepared.noop) await clearFenceHold(tx, { kind: FACT_FENCE_KIND, sourceId: row.source_id, ownerKey: fenceOwnerKey(row.slug) });
-    if (snapshot && isHoldingSlug(row.slug) && !isSegmentedPage(snapshot.page)) await pruneHoldingPageVersions(tx, snapshot.page.id);
+    if (snapshot && isHoldingSlug(row.slug) && !isSegmentedPage(snapshot.page)) await tx.pruneHoldingPageVersions(snapshot.page.id);
     const indexed = { ...fact, valid_from: fact.valid_from ?? pageDate };
     return { id: await insert(tx, rowNum, input.storedVisibility ? { ...indexed, visibility: input.storedVisibility as NewFact['visibility'] } : indexed), pageReceipt };
   } };

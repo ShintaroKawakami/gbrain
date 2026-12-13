@@ -273,7 +273,6 @@ pub struct Store {
     pub(crate) env: Arc<dyn Env>,
     /// Decoded vectors, kept across reads (`vectors.rs`). It is fed from committed snapshots
     /// only.
-    #[allow(dead_code)] // the vector search family reads it
     pub(crate) vectors: vectors::VectorCache,
     /// The write trust context: the transaction-local trust settings (`write_trust.rs`).
     pub(crate) write_context: write_trust::WriteContextSlot,
@@ -576,7 +575,15 @@ thread_local! {
     /// Runs once after `open_dir_once` read `FORMAT` and before it writes one: the seam for a `FORMAT` put in place between.
     pub(crate) static BEFORE_FORMAT_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Runs before each snapshot an unbound `Store::read` opens, with the 1-based count of the snapshots opened while it
+    /// is set: the seam a test uses to commit a write between two snapshots of one read.
+    pub(crate) static BEFORE_SNAPSHOT: std::cell::RefCell<Option<(usize, SnapshotHook)>> =
+        const { std::cell::RefCell::new(None) };
 }
+
+/// The hook `BEFORE_SNAPSHOT` runs, given the count of the snapshot about to open.
+#[cfg(test)]
+pub(crate) type SnapshotHook = Box<dyn FnMut(usize)>;
 
 /// Runs a pending format upgrade on the record file itself, before the concurrent-writes layer
 /// wraps it. The upgrade is still one write transaction, but its writes go to the record file's
@@ -1153,7 +1160,17 @@ impl Store {
     pub(crate) fn read(&self) -> Result<Box<dyn KvRead>> {
         let read = match &self.bound {
             Some(tx) => tx.reader(),
-            None => self.kv.snapshot()?,
+            None => {
+                #[cfg(test)]
+                {
+                    // Taken out while it runs, so the hook's own reads neither count nor run it again.
+                    if let Some((n, mut hook)) = BEFORE_SNAPSHOT.with(|h| h.borrow_mut().take()) {
+                        hook(n + 1);
+                        BEFORE_SNAPSHOT.with(|h| *h.borrow_mut() = Some((n + 1, hook)));
+                    }
+                }
+                self.kv.snapshot()?
+            }
         };
         // A process whose open-time scan could not store the member-access flag reads it as '1'
         // everywhere, the privacy policies' own reads of it included (`access_flag.rs`).
@@ -1984,3 +2001,5 @@ mod json_depth_tests {
         assert_eq!(json_depth(br#"["\\",[[]]]"#), 3);
     }
 }
+
+pub mod people_promotions;

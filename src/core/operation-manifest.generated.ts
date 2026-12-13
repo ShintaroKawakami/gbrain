@@ -406,7 +406,7 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
       "context": {
         "type": "number",
         "appliesWith": "grep",
-        "description": "Applies only with grep (ignored without it): paragraphs of context either side (default 1, max 5).",
+        "description": "Applies only with grep (rejected on CLI/direct calls; ignored over MCP without grep): paragraphs of context either side (default 1, max 5).",
         "fullSurfaceOnly": true
       },
       "include_deleted": {
@@ -526,6 +526,11 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
         "type": "boolean",
         "required": false,
         "description": "No Timeline in content: delete its entries.",
+        "fullSurfaceOnly": true
+      },
+      "refuse_lowering": {
+        "type": "boolean",
+        "description": "Refuse with trust_lowering_refused if this write would lower the page's trust tier (for example overwriting a user_confirmed or operator_curated page); nothing is written.",
         "fullSurfaceOnly": true
       },
       "wait_ms": {
@@ -1081,11 +1086,22 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
         "type": "string",
         "description": "Why this change, one line (max 500 chars); kept in page history.",
         "fullSurfaceOnly": true
+      },
+      "refuse_lowering": {
+        "type": "boolean",
+        "description": "Refuse with trust_lowering_refused if this write would lower the page's trust tier (for example overwriting a user_confirmed or operator_curated page); nothing is written.",
+        "fullSurfaceOnly": true
       }
     },
     "mutating": true,
     "scope": "write",
     "area": "pages",
+    "cliHints": {
+      "name": "edit",
+      "positional": [
+        "slug"
+      ]
+    },
     "effect": "brain",
     "destructive": false
   },
@@ -1142,6 +1158,11 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
       "wait_ms": {
         "type": "number",
         "description": "Commit wait ms (0-30000, default 5000)."
+      },
+      "refuse_lowering": {
+        "type": "boolean",
+        "description": "Refuse with trust_lowering_refused if this write would lower the page's trust tier (for example overwriting a user_confirmed or operator_curated page); nothing is written.",
+        "fullSurfaceOnly": true
       }
     },
     "mutating": true,
@@ -1188,6 +1209,11 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
               "type": "boolean",
               "description": "Content without a Timeline section deletes its dated entries."
             },
+            "refuse_lowering": {
+              "type": "boolean",
+              "description": "Refuse with trust_lowering_refused if this write would lower the page's trust tier (for example overwriting a user_confirmed or operator_curated page); nothing is written.",
+              "fullSurfaceOnly": true
+            },
             "reason": {
               "type": "string",
               "description": "Why this change, one line (max 500 chars); kept in page history.",
@@ -1204,6 +1230,11 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
       "source_id": {
         "type": "string",
         "description": "Write source."
+      },
+      "refuse_lowering": {
+        "type": "boolean",
+        "description": "Default refuse_lowering for pages in this batch that omit it.",
+        "fullSurfaceOnly": true
       },
       "wait_ms": {
         "type": "number",
@@ -4767,6 +4798,9 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     "idempotent": true,
     "agentCallable": true,
     "outputRedaction": "no_stored_text",
+    "cliHints": {
+      "name": "capabilities"
+    },
     "annotations": {
       "title": "capabilities (what this connection can call)",
       "readOnlyHint": true
@@ -5216,7 +5250,7 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     "outputRedaction": {
       "exempt": "admin-scoped job introspection: job params and results are operator data, not retrieved brain text"
     },
-    "description": "Submit a background job. Remote callers may submit sync, import, lint or lint-fix for their authenticated filesystem source. Other kinds require local CLI or a dedicated operation.",
+    "description": "Submit a background job. Non-idempotent — before retrying after an ambiguous error, inspect list_jobs first. Remote callers may submit sync, import, lint or lint-fix for their authenticated filesystem source (queue is clamped to \"default\" and priority to non-urgent 10). Other kinds require local CLI or a dedicated operation.",
     "params": {
       "name": {
         "type": "string",
@@ -5229,11 +5263,11 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
       },
       "queue": {
         "type": "string",
-        "description": "Queue name (default: \"default\")"
+        "description": "Queue name (default: \"default\"; clamped to \"default\" for remote callers)"
       },
       "priority": {
         "type": "number",
-        "description": "Priority (0 = highest, default: 0)"
+        "description": "Priority (0 = highest, default: 0; clamped to 10 for remote callers so host priority-0 maintenance is never preempted)"
       },
       "max_attempts": {
         "type": "number",
@@ -7611,7 +7645,7 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
       },
       "question": {
         "type": "string",
-        "description": "Rank facts by relevance."
+        "description": "Rank facts and search pages (prose)."
       },
       "query": {
         "type": "string",

@@ -1075,6 +1075,7 @@ export interface SearchResult {
   recency_boost?: number;
   /** v0.42.x (#2390) — multiplier applied by applyChronicleTypeBoost (event/diary on temporal queries). */
   chronicle_boost?: number;
+  /** GST-6064 — bounded multiplier for effective_date/title calendar-date matches. */ temporal_date_boost?: number;
   /** Multiplier applied by applyExactMatchBoost. */
   exact_match_boost?: number;
   /** Multiplier applied by applyGraphSignals (adjacency hit). */
@@ -1177,7 +1178,7 @@ export interface SearchResult {
   superseded_claim?: { fact_id: number; valid_from: string };
   /**
    * T4 — the strongest signal that surfaced this page (alias_hit >
-   * exact_title_match > high_vector_match > keyword_exact > weak_semantic).
+   * exact_title_match > high_vector_match > keyword_exact > weak_keyword / weak_semantic).
    * Computed by classifyEvidence at the end of the hybrid pipeline.
    */
   evidence?: import('./search/evidence.ts').Evidence;

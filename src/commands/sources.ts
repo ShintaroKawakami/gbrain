@@ -34,6 +34,7 @@
  */
 
 import { writeFileSync, unlinkSync, existsSync } from 'fs';
+import { ensureLocalGitExclude } from '../cli/local-git-exclude.ts';
 import { join } from 'path';
 import { createHash } from 'crypto';
 import type { BrainEngine } from '../core/engine.ts';
@@ -1110,12 +1111,12 @@ async function runRename(engine: BrainEngine, args: string[]): Promise<void> {
     console.error('Usage: gbrain sources rename <id> <new-display-name>');
     process.exit(2);
   }
-  const src = await fetchSource(engine, id);
+  const src = await engine.getSource(id);
   if (!src) {
     console.error(`Source "${id}" not found.`);
     process.exit(4);
   }
-  await engine.executeRaw(`UPDATE sources SET name = $1 WHERE id = $2`, [newName, id]);
+  await engine.renameSource(id, newName);
   console.log(`Renamed source "${id}" display: ${src.name} → ${newName} (id is immutable).`);
 }
 
@@ -1147,9 +1148,11 @@ function runAttach(args: string[]): void {
     process.exit(2);
   }
   validateSourceId(id);
-  const dotfile = join(process.cwd(), '.gbrain-source');
+  const cwd = process.cwd();
+  const dotfile = join(cwd, '.gbrain-source');
   writeFileSync(dotfile, id + '\n', 'utf8');
-  console.log(`Attached ${process.cwd()} to source "${id}" via .gbrain-source.`);
+  ensureLocalGitExclude(cwd, [dotfile]);
+  console.log(`Attached ${cwd} to source "${id}" via .gbrain-source.`);
   console.log(`Commands run from this directory (or any subdirectory) will default to this source.`);
 }
 
