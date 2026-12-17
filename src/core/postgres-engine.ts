@@ -118,7 +118,7 @@ import { traceSqlOptions } from './sql-trace.ts';
 import { postgresSecurityConnectError, withPgTls } from './pg-tls.ts';
 import { hasPostgresCancellationCapability, postgresCancellationUnavailable, reserveWithCancellation } from './postgres-engine/cancellation.ts';
 import { runBoundedStatement, runDeadlineRead } from './postgres-engine/bounded-statement.ts';
-import { needsJitOff, runJitOffStatement } from './postgres-engine/jit-off-statement.ts';
+import { combineRequestSignal, needsJitOff, runJitOffStatement } from './postgres-engine/jit-off-statement.ts';
 import { retrySchemaReplayOnDeadlock, schemaDiagnosticConnection, withSchemaLockTimeout } from './postgres-engine/schema-lock-timeout.ts';
 export { hasPostgresCancellationCapability } from './postgres-engine/cancellation.ts';
 import type {
@@ -171,7 +171,7 @@ import { sanitizeForJsonb, sanitizeText, buildLinkRows, buildTimelineRows } from
 import { SCHEMA_SQL } from './schema-embedded.generated.ts';
 import { verifySchema } from './schema-verify.ts';
 import { applyChunkEmbeddingIndexPolicy, dropZombieIndexes, supportsHnswIterativeScan } from './vector-index.ts';
-import { searchIndexWalk, searchVectorPool, readVectorPool, remainingVectorBudget, type VectorPoolAttempt, POOL_MAX_SCAN_TUPLES } from './search/vector-pool.ts';
+import { searchIndexWalk, searchVectorPool, readVectorPool, remainingVectorBudget, indexWalkMaxScanTuples, type VectorPoolAttempt, POOL_MAX_SCAN_TUPLES } from './search/vector-pool.ts';
 import { BRAIN_CHUNK_ESTIMATE_SQL, BRAIN_CHUNK_ESTIMATE_TIMEOUT_MS, brainChunkEstimateLoader, buildVectorSearchStatement, PAGE_SOURCE_STATS_SQL, SCOPE_CHUNKS_SQL, SCOPE_CHUNKS_TOTAL_SQL, VECTOR_EXTENSION_VERSION_SQL, vectorScopeLoader, vectorStatementForms, type PageSourceStats, type ScopeChunkCount, type VectorSearchStatement } from './search/vector-statement.ts';
 import { VECTOR_SETTING_DEFAULTS, vectorAttemptFlags, vectorScanSettings } from './search/vector-settings.ts';
 import { guardSearchStatistics } from './search/projection-statistics.ts';
@@ -230,7 +230,8 @@ import { DELETE_BATCH_SIZE, TRAVERSE_PATH_ROW_CAP, TRAVERSE_WALK_ROW_CAP } from 
 import { PageMissingError } from './engine-errors.ts';
 import { EMBED_SKIP_FILTER_FRAGMENT } from './embed-skip.ts';
 import { holdSchemaMigrationSessionLock, holdSchemaMigrationTransactionLock } from './postgres-engine/init-schema-lock.ts';
-import { assertSchemaNotAhead } from './schema-client-behind.ts';
+import { readSchemaReplayState, schemaReplayFingerprint, stampSchemaReplayIfAtHead, trySkipSchemaReplay } from './postgres-engine/schema-replay.ts';
+import { retryReadOnlyOnDeadlock } from './deadlock-retry.ts';
 import { isPipelinableSearchRead, SEARCH_JIT_OFF, withSearchJitOff, withSearchSettings, type SearchSettings } from './postgres-engine/search-settings.ts';
 import { loadKeywordStatementTimeout } from './postgres-engine/keyword-statement-timeout.ts';
 import { applyPostgresForwardReferenceBootstrap } from './engine-sql/bootstrap.ts';
@@ -319,7 +320,7 @@ import { ENGINE_ROOT } from './engine-root.ts';
 import { insertEvalCandidate } from './feedback/store.ts';
 import * as entityReadsImpl from './engine-sql/entity-reads.ts';
 import type { TrustTier } from './trust/tier.ts';
-import type { PageTrustLookup, RowTrustLookup } from './engine.ts';
+import type { InitSchemaOptions, PageTrustLookup, RowTrustLookup } from './engine.ts';
 import { deadlineReadSettings } from './postgres-engine/search-settings.ts';
 import * as syncReasonReadsImpl from './engine-sql/sync-reason-reads.ts';
 import * as trustWithdrawalsImpl from './engine-sql/trust-withdrawals.ts';
@@ -520,14 +521,14 @@ export class PostgresEngine implements BrainEngine {
   private get autocommitSql(): SqlExecutor {
     return postgresExecutor(this.sql, {
       runUnsafe: (c, sql, params, opts) => retryReadOnlyAutocommit(c, cc => this.runUnsafe(cc, sql, params, opts)),
-      gauge: this.checkoutGauge,
+      gauge: this.checkoutGauge, inTransaction: this._pageTransaction, settleMs: cancelSettleMs,
     });
   }
   /** Executor over a handle the engine yielded (e.g. `withScopedReadTransaction`'s `tx`). */
   private engineSqlOn(conn: ReturnType<typeof postgres>): SqlExecutor {
     return postgresExecutor(conn, {
       runUnsafe: (c, sql, params, opts) => this.runUnsafe(c, sql, params, opts),
-      gauge: this.checkoutGauge,
+      gauge: this.checkoutGauge, inTransaction: this._pageTransaction || typeof (conn as { reserve?: unknown }).reserve !== 'function', settleMs: cancelSettleMs,
     });
   }
   // Source-scope binding for Postgres RLS — opt-in via env var.
@@ -892,7 +893,7 @@ export class PostgresEngine implements BrainEngine {
   }
 
   /** `embedding` sizes a fresh schema (engine graduation passes the source's layout); a stored identity still wins. */
-  async initSchema(opts: { embedding?: { dimensions: number; model: string } } = {}): Promise<void> {
+  async initSchema(opts: InitSchemaOptions = {}): Promise<void> {
     // v0.30.1 (X1): route DDL through the direct pool when ConnectionManager
     // is in dual-pool mode. The pooler's 2-min statement_timeout truncates
     // SCHEMA_SQL replays + migrations on Supabase; the direct pool gets
@@ -936,29 +937,23 @@ export class PostgresEngine implements BrainEngine {
     });
     try {
       await withSchemaMigrationLock(this, async () => {
-        await assertSchemaNotAhead((q) => pool.unsafe(q), registeredLatestVersion()); // #7776: an older binary never replays its schema over a newer one
-        // Another initSchema may have recorded an identity between the read above and this lock: check it again here.
+        const newest = registeredLatestVersion();
+        const ddlQuery = (q: string, p?: unknown[]) => pool.unsafe(q, p as never);
+        const replayState = await readSchemaReplayState(ddlQuery, newest); // #7776: refuses client_behind before any DDL
         const lockedIdentity = storedIdentity ? null : await readStoredEmbeddingIdentity(this);
         if (lockedIdentity?.model) {
           if (embedded) assertEmbeddedEmbedding(embedded, lockedIdentity);
           if (lockedIdentity.dimensions !== dims || lockedIdentity.model !== model) sqlText = getPostgresSchema(lockedIdentity.dimensions, lockedIdentity.model);
         }
-        // The bootstrap and the replay share one backend: withSchemaLockTimeout sets a session lock_timeout on it.
-        // On a pool of more than one it is a reserved backend (checkout gauge only, no long-hold permit: migrations
-        // reserve their own); a pool of one is already a single backend.
+        const fingerprint = schemaReplayFingerprint(sqlText);
+        if (trySkipSchemaReplay(this, replayState, fingerprint, newest, opts)) return;
         const pinned = pool.options.max > 1;
         if (pinned) this.checkoutGauge.acquire('reserved');
         const conn: postgres.Sql = pinned ? await pool.reserve().catch((e) => { this.checkoutGauge.release('reserved'); throw e; }) : pool;
         if (pinned) this.checkoutGauge.checkedOut();
         try {
-          // Pre-schema bootstrap: add forward-referenced state the embedded schema
-          // blob requires but that older brains don't have yet (issues #366/#375/
-          // #378/#396 + #266/#357). Idempotent on fresh installs and modern brains.
-          // Threads the DDL connection so the bootstrap probes run inside the schema
-          // lock, not on the pooler outside it (Codex P1 finding, v0.36 dreamy-thompson wave).
           await this.applyForwardReferenceBootstrap(conn);
-
-          await retrySchemaReplayOnDeadlock(() => withSchemaLockTimeout(conn, () => conn.unsafe(sqlText), { step: 'replay', diagnostic: schemaDiagnosticConnection(this._savedConfig?.database_url) })); // #5227: bounded wait, typed schema_lock_blocked; #6143: a deadlock victim runs again
+          await retrySchemaReplayOnDeadlock(() => withSchemaLockTimeout(conn, () => conn.unsafe(sqlText), { step: 'replay', diagnostic: schemaDiagnosticConnection(this._savedConfig?.database_url) })); // #5227/#6143
         } finally {
           if (pinned) { (conn as postgres.ReservedSql).release(); this.checkoutGauge.release('reserved'); }
         }
@@ -987,6 +982,7 @@ export class PostgresEngine implements BrainEngine {
             process.stderr.write(`  HNSW sweep: dropped ${result.dropped.length} zombie index(es)\n`);
           }
         } catch { /* best-effort */ }
+        await stampSchemaReplayIfAtHead(this, ddlQuery, fingerprint, newest);
       });
     } finally {
       logConnectionEvent({
@@ -1037,7 +1033,7 @@ export class PostgresEngine implements BrainEngine {
   }
 
   async transactionDirect<T>(fn: (engine: BrainEngine) => Promise<T>, opts?: TransactionOptions): Promise<T> {
-    const conn = !this._pageTransaction && this.connectionManager?.isDualPoolActive()
+    const conn = !this._pageTransaction && (this.connectionManager?.isDualPoolActive() || (opts?.ddl && this.connectionManager?.hasDirectDdlRoute?.()))
       ? await this.connectionManager.ddl() : this.sql;
     return this.transactionOn(conn, fn, opts);
   }
@@ -1086,10 +1082,11 @@ export class PostgresEngine implements BrainEngine {
     if (sessionSignal?.aborted) throw new DOMException('aborted', 'AbortError');
     let pool = this.sql;
     let releasePermit: (() => void) | null = null;
-    if (!this._pageTransaction && opts?.route !== 'ordinary' && this.connectionManager?.isDualPoolActive()) {
+    const cm = this.connectionManager;
+    if (!this._pageTransaction && opts?.route !== 'ordinary' && cm && (cm.isDualPoolActive() || (opts?.selfContained && cm.hasDirectDdlRoute?.()))) {
       try {
-        const direct = await this.connectionManager.ddl();
-        releasePermit = tryAcquirePoolLongHold(direct, this.connectionManager.describeMode().direct_pool_size ?? DEFAULT_DIRECT_POOL_SIZE);
+        const direct = await cm.ddl();
+        releasePermit = tryAcquirePoolLongHold(direct, cm.describeMode().direct_pool_size ?? DEFAULT_DIRECT_POOL_SIZE, cm.isDualPoolActive() ? undefined : { selfContained: opts?.selfContained });
         if (releasePermit) pool = direct;
       } catch {
         // A disabled direct route falls back to the same bounded ordinary pool.
@@ -1378,7 +1375,7 @@ export class PostgresEngine implements BrainEngine {
   readSegmentedVersionBodyBytes(pageId: number, generation: number) { return this.engineRead(exec => exportReadsImpl.readSegmentedVersionBodyBytes(exec, pageId, generation)); }
   listAccessPolicySourceIds() { return exportReadsImpl.listAccessPolicySourceIds(this); }
   readReflexLiveKeys(scope: reflexReadsImpl.ReflexScope, slugs: readonly string[]) { return reflexReadsImpl.readReflexLiveKeys(this.executeRaw.bind(this), scope, slugs); }
-  readReflexPages(scope: reflexReadsImpl.ReflexScope, match: reflexReadsImpl.ReflexPageMatch) { return reflexReadsImpl.readReflexPages(this.executeRaw.bind(this), scope, match); }
+  readReflexPages(scope: reflexReadsImpl.ReflexScope, match: reflexReadsImpl.ReflexPageMatch) { return this.ownRawRead(raw => reflexReadsImpl.readReflexPages(raw.executeRaw.bind(raw), scope, match)); }
   // v0.37.0 — domain-bank engine methods (D14 + D5 + D10).
   //
   // `listPrefixSampledPages`: one page per prefix, tiebroken by inbound-link
@@ -1426,7 +1423,7 @@ export class PostgresEngine implements BrainEngine {
   readIgnoredPrivacyLabelPages(sourceId: string, scope: { slugs: readonly string[] } | { since: string }, opts?: { limit?: number; timeoutMs?: number; honorAliases?: boolean }) { return entityReadsImpl.readIgnoredPrivacyLabelPages(this, sourceId, scope, opts); }
   readLivePageFrontmatter(sourceId: string, slug: string, opts?: { timeoutMs?: number }) { return entityReadsImpl.readLivePageFrontmatter(this, sourceId, slug, opts); }
   listLocalPathSources() { return this.ownRawRead(exec => sourcesImpl.listLocalPathSources(exec)); }
-  listSourceRoutingRows() { return this.ownRawRead(exec => sourcesImpl.listSourceRoutingRows(exec)); }
+  listSourceRoutingRows() { return retryReadOnlyOnDeadlock(this, () => this.ownRawRead(exec => sourcesImpl.listSourceRoutingRows(exec))); }
   countDefaultSourceSplit() { return this.ownRawRead(exec => sourcesImpl.countDefaultSourceSplit(exec)); }
   listImportOriginDirs(excludeSourceId: string) { return this.ownRawRead(exec => sourcesImpl.listImportOriginDirs(exec, excludeSourceId)); }
   sampleImportedDirSlugs(sourceId: string, dirUris: string[]) { return this.ownRawRead(exec => sourcesImpl.sampleImportedDirSlugs(exec, sourceId, dirUris)); }
@@ -1700,7 +1697,7 @@ export class PostgresEngine implements BrainEngine {
       runProbe: (match, rank) => runKeyword(match, true, rank),
       runHandles: handles => keywordPagesImpl.searchHandlePages((read, settings) => runScoped(tx => read(scopedRead(this.engineSqlOn(tx))), settings), query, handles, opts, limit, { statementTimeout, statementSettings: KEYWORD_STATEMENT_SETTINGS }),
       runRelaxed: async (orQuery) => {
-        const shares = await readOrTokenShares((sql, p) => this.executeRaw(sql, p), query, ftsLang);
+        const shares = await readOrTokenShares((sql, p) => this.executeRaw(sql, p, opts?.excludePrivate ? { jitOff: true } : undefined), query, ftsLang);
         const narrowed = narrowedOrFallbackText(shares), common = commonOrTokens(shares, RARE_TERM_CHUNK_CAP);
         const rareTerms = this._pageTransaction ? null : rareTermsToRead(query, offset, common);
         let rarityRows: RareTermPages[] | undefined;
@@ -1946,7 +1943,7 @@ export class PostgresEngine implements BrainEngine {
     const statementFor = vectorStatementForms(chunkManifest => buildVectorSearchStatement({ dialect: 'postgres', embedding, limit, offset: opts?.offset || 0, opts, scope, chunkManifest, brainChunks }));
     const stmt = statementFor(true);
     const iterative = await this.vectorIterativeScanSupported();
-    const attempt = { innerLimit: stmt.innerLimit, maxScanTuples: stmt.indexWalkSql || stmt.scopeScanSql ? Math.max(2_000, stmt.innerLimit * stmt.indexWalkOverfetch) : POOL_MAX_SCAN_TUPLES, remainingMs: 8_000, exact: false, indexWalk: !!stmt.indexWalkSql, scopeScan: !stmt.indexWalkSql && !!stmt.scopeScanSql };
+    const attempt = { innerLimit: stmt.innerLimit, maxScanTuples: stmt.indexWalkSql || stmt.scopeScanSql ? indexWalkMaxScanTuples(stmt.innerLimit, stmt.indexWalkOverfetch) : POOL_MAX_SCAN_TUPLES, remainingMs: 8_000, exact: false, indexWalk: !!stmt.indexWalkSql, scopeScan: !stmt.indexWalkSql && !!stmt.scopeScanSql };
     const [row] = await this.runVectorAttempt(statementFor, attempt, iterative, opts, (tx, sql, bound) => tx.unsafe(`EXPLAIN (FORMAT JSON) ${sql}`, bound));
     const plan = row?.['QUERY PLAN'];
     return (Array.isArray(plan) ? plan[0] : plan) as Record<string, unknown>;
@@ -2566,70 +2563,72 @@ export class PostgresEngine implements BrainEngine {
   }
 
   async getOntology(entitySlug: string, opts?: OntologyReadOpts): Promise<OntologyValue[]> {
-    const sql = this.sql;
-    const minConf = opts?.minConfidence ?? 0;
-    const includeQ = opts?.includeQuarantined ?? false;
-    const asof = opts?.asof ?? null;
-    const scope = opts?.sourceIds && opts.sourceIds.length
-      ? sql`AND source_id = ANY(${opts.sourceIds})`
-      : sql`AND (${opts?.sourceId ?? null}::text IS NULL OR source_id = ${opts?.sourceId ?? null})`;
-    // Provenance/entity page gates and the deleted-page hide, BEFORE DISTINCT ON: the caller gets the newest value they may see.
-    const privacy = sql.unsafe(`AND ${deletedPageProjectionHiddenSql('facts', 'facts')} AND ${rederiveHiddenSql('facts', 'facts')}${opts?.excludePrivate ? ` AND ${privateFactFilterForReader('facts')}` : ''}${opts?.excludeDiary ? ` AND NOT starts_with(COALESCE(source_markdown_slug, ''), 'life/diary/')` : ''}`);
-    const visibility = opts?.visibility ? sql`AND visibility = ANY(${opts.visibility})` : sql``;
-    const rows = await sql<OntologyValue[]>`
-      SELECT DISTINCT ON (dimension)
-        dimension, value, confidence,
-        source_markdown_slug AS source, valid_from, valid_until AS valid_to,
-        COALESCE(dim_status, 'active') AS status, id AS fact_id
-      FROM facts
-      WHERE entity_slug = ${entitySlug} AND dimension IS NOT NULL AND expired_at IS NULL AND ${sql.unsafe(NOT_CONVERSATION_SLOT_SQL)}
-        ${scope} ${privacy} ${visibility}
-        AND COALESCE(valid_from, '-infinity'::timestamptz) <= COALESCE(${asof}::timestamptz, now())
-        AND COALESCE(valid_until, 'infinity'::timestamptz) > COALESCE(${asof}::timestamptz, now())
-        AND confidence >= ${minConf}
-        AND (${includeQ}::boolean OR dim_status IS NULL OR dim_status = 'active')
-      ORDER BY dimension, valid_from DESC NULLS LAST, confidence DESC, id DESC`;
-    return rows.map((r) => ({ ...r, confidence: Number(r.confidence), fact_id: Number(r.fact_id) }));
+    const run = async (sql: ReturnType<typeof postgres>): Promise<OntologyValue[]> => {
+      const minConf = opts?.minConfidence ?? 0, includeQ = opts?.includeQuarantined ?? false, asof = opts?.asof ?? null;
+      const scope = opts?.sourceIds && opts.sourceIds.length
+        ? sql`AND source_id = ANY(${opts.sourceIds})`
+        : sql`AND (${opts?.sourceId ?? null}::text IS NULL OR source_id = ${opts?.sourceId ?? null})`;
+      // Provenance/entity page gates and the deleted-page hide, BEFORE DISTINCT ON: the caller gets the newest value they may see.
+      const privacy = sql.unsafe(`AND ${deletedPageProjectionHiddenSql('facts', 'facts')} AND ${rederiveHiddenSql('facts', 'facts')}${opts?.excludePrivate ? ` AND ${privateFactFilterForReader('facts')}` : ''}${opts?.excludeDiary ? ` AND NOT starts_with(COALESCE(source_markdown_slug, ''), 'life/diary/')` : ''}`);
+      const visibility = opts?.visibility ? sql`AND visibility = ANY(${opts.visibility})` : sql``;
+      const rows = await sql<OntologyValue[]>`
+        SELECT DISTINCT ON (dimension)
+          dimension, value, confidence,
+          source_markdown_slug AS source, valid_from, valid_until AS valid_to,
+          COALESCE(dim_status, 'active') AS status, id AS fact_id
+        FROM facts
+        WHERE entity_slug = ${entitySlug} AND dimension IS NOT NULL AND expired_at IS NULL AND ${sql.unsafe(NOT_CONVERSATION_SLOT_SQL)}
+          ${scope} ${privacy} ${visibility}
+          AND COALESCE(valid_from, '-infinity'::timestamptz) <= COALESCE(${asof}::timestamptz, now())
+          AND COALESCE(valid_until, 'infinity'::timestamptz) > COALESCE(${asof}::timestamptz, now())
+          AND confidence >= ${minConf}
+          AND (${includeQ}::boolean OR dim_status IS NULL OR dim_status = 'active')
+        ORDER BY dimension, valid_from DESC NULLS LAST, confidence DESC, id DESC`;
+      return rows.map((r) => ({ ...r, confidence: Number(r.confidence), fact_id: Number(r.fact_id) }));
+    };
+    return opts?.excludePrivate ? this.jitOffRead(run) : run(this.sql);
   }
 
   async discoverOntologyDimensions(opts?: { sourceId?: string; sourceIds?: string[] }): Promise<OntologyDimensionStat[]> {
-    const sql = this.sql;
-    const scope = opts?.sourceIds && opts.sourceIds.length
-      ? sql`AND source_id = ANY(${opts.sourceIds})`
-      : sql`AND (${opts?.sourceId ?? null}::text IS NULL OR source_id = ${opts?.sourceId ?? null})`;
-    const rows = await sql<{ dimension: string; entities: number; observations: number }[]>`
-      SELECT dimension, count(DISTINCT entity_slug)::int AS entities, count(*)::int AS observations
-      FROM facts
-      WHERE dimension IS NOT NULL AND expired_at IS NULL AND ${sql.unsafe(rederiveHiddenSql('facts', 'facts'))} AND ${sql.unsafe(NOT_CONVERSATION_SLOT_SQL)} ${scope}
-      GROUP BY dimension ORDER BY entities DESC, dimension`;
-    return rows.map((r) => ({ dimension: r.dimension, entities: Number(r.entities), observations: Number(r.observations) }));
+    return this.jitOffRead(async (sql) => {
+      const scope = opts?.sourceIds && opts.sourceIds.length
+        ? sql`AND source_id = ANY(${opts.sourceIds})`
+        : sql`AND (${opts?.sourceId ?? null}::text IS NULL OR source_id = ${opts?.sourceId ?? null})`;
+      const rows = await sql<{ dimension: string; entities: number; observations: number }[]>`
+        SELECT dimension, count(DISTINCT entity_slug)::int AS entities, count(*)::int AS observations
+        FROM facts
+        WHERE dimension IS NOT NULL AND expired_at IS NULL AND ${sql.unsafe(rederiveHiddenSql('facts', 'facts'))} AND ${sql.unsafe(NOT_CONVERSATION_SLOT_SQL)} ${scope}
+        GROUP BY dimension ORDER BY entities DESC, dimension`;
+      return rows.map((r) => ({ dimension: r.dimension, entities: Number(r.entities), observations: Number(r.observations) }));
+    });
   }
 
   async findOntologyConflicts(opts?: PageReadScope & Pick<OntologyReadOpts, 'minConfidence' | 'visibility' | 'excludeDiary'>): Promise<OntologyConflict[]> {
-    const sql = this.sql;
-    const minConf = opts?.minConfidence ?? 0;
-    const scope = opts?.sourceIds && opts.sourceIds.length
-      ? sql`AND source_id = ANY(${opts.sourceIds})`
-      : sql`AND (${opts?.sourceId ?? null}::text IS NULL OR source_id = ${opts?.sourceId ?? null})`;
-    // Same page gates as getOntology, inside the CTE so a conflict
-    // that only exists because of a hidden provenance is never reported.
-    const privacy = sql.unsafe(`AND ${deletedPageProjectionHiddenSql('facts', 'facts')} AND ${rederiveHiddenSql('facts', 'facts')}${opts?.excludePrivate ? ` AND ${privateFactFilterForReader('facts')}` : ''}${opts?.excludeDiary ? ` AND NOT starts_with(COALESCE(source_markdown_slug, ''), 'life/diary/')` : ''}`);
-    const visibility = opts?.visibility ? sql`AND visibility = ANY(${opts.visibility})` : sql``;
-    const rows = await sql<{ entity_slug: string; dimension: string; values: OntologyConflict['values'] }[]>`
-      WITH cur AS (
-        SELECT entity_slug, dimension, value, source_markdown_slug AS source, confidence, id AS fact_id
-        FROM facts
-        WHERE dimension IS NOT NULL AND expired_at IS NULL AND valid_until IS NULL AND ${sql.unsafe(NOT_CONVERSATION_SLOT_SQL)}
-          AND (dim_status IS NULL OR dim_status = 'active')
-          AND confidence >= ${minConf} ${scope} ${privacy} ${visibility}
-      )
-      SELECT entity_slug, dimension,
-             json_agg(json_build_object('value', value, 'source', source, 'confidence', confidence, 'fact_id', fact_id) ORDER BY fact_id) AS values
-      FROM cur
-      GROUP BY entity_slug, dimension
-      HAVING count(DISTINCT value) >= 2 AND count(DISTINCT source) >= 2
-      ORDER BY entity_slug, dimension`;
-    return rows.map((r) => ({ entity_slug: r.entity_slug, dimension: r.dimension, values: r.values }));
+    return this.jitOffRead(async (sql) => {
+      const minConf = opts?.minConfidence ?? 0;
+      const scope = opts?.sourceIds && opts.sourceIds.length
+        ? sql`AND source_id = ANY(${opts.sourceIds})`
+        : sql`AND (${opts?.sourceId ?? null}::text IS NULL OR source_id = ${opts?.sourceId ?? null})`;
+      // Same page gates as getOntology, inside the CTE so a conflict
+      // that only exists because of a hidden provenance is never reported.
+      const privacy = sql.unsafe(`AND ${deletedPageProjectionHiddenSql('facts', 'facts')} AND ${rederiveHiddenSql('facts', 'facts')}${opts?.excludePrivate ? ` AND ${privateFactFilterForReader('facts')}` : ''}${opts?.excludeDiary ? ` AND NOT starts_with(COALESCE(source_markdown_slug, ''), 'life/diary/')` : ''}`);
+      const visibility = opts?.visibility ? sql`AND visibility = ANY(${opts.visibility})` : sql``;
+      const rows = await sql<{ entity_slug: string; dimension: string; values: OntologyConflict['values'] }[]>`
+        WITH cur AS (
+          SELECT entity_slug, dimension, value, source_markdown_slug AS source, confidence, id AS fact_id
+          FROM facts
+          WHERE dimension IS NOT NULL AND expired_at IS NULL AND valid_until IS NULL AND ${sql.unsafe(NOT_CONVERSATION_SLOT_SQL)}
+            AND (dim_status IS NULL OR dim_status = 'active')
+            AND confidence >= ${minConf} ${scope} ${privacy} ${visibility}
+        )
+        SELECT entity_slug, dimension,
+               json_agg(json_build_object('value', value, 'source', source, 'confidence', confidence, 'fact_id', fact_id) ORDER BY fact_id) AS values
+        FROM cur
+        GROUP BY entity_slug, dimension
+        HAVING count(DISTINCT value) >= 2 AND count(DISTINCT source) >= 2
+        ORDER BY entity_slug, dimension`;
+      return rows.map((r) => ({ entity_slug: r.entity_slug, dimension: r.dimension, values: r.values }));
+    });
   }
 
   // Raw data
@@ -2880,7 +2879,8 @@ export class PostgresEngine implements BrainEngine {
     entitySlug: string,
     opts?: FactListOpts,
   ): Promise<FactRow[]> {
-    return factsImpl.listFactsByEntity(unscopedExecutor(this.engineSql, 'facts: unscoped on master (EO4 inventory)'), source_id, entitySlug, opts);
+    const run = (exec: SqlExecutor) => factsImpl.listFactsByEntity(unscopedExecutor(exec, 'facts: unscoped on master (EO4 inventory)'), source_id, entitySlug, opts);
+    return opts?.excludePrivate || opts?.activeOnly === false ? this.jitOffRead(tx => run(this.engineSqlOn(tx))) : run(this.engineSql);
   }
 
   async listFactsSince(
@@ -2888,7 +2888,8 @@ export class PostgresEngine implements BrainEngine {
     since: Date,
     opts?: RecallFactReadOpts,
   ): Promise<FactRow[]> {
-    return factsImpl.listFactsSince(unscopedExecutor(this.engineSql, 'facts: unscoped on master (EO4 inventory)'), source_id, since, opts);
+    const run = (exec: SqlExecutor) => factsImpl.listFactsSince(unscopedExecutor(exec, 'facts: unscoped on master (EO4 inventory)'), source_id, since, opts);
+    return opts?.excludePrivate || opts?.activeOnly === false ? this.jitOffRead(tx => run(this.engineSqlOn(tx))) : run(this.engineSql);
   }
 
   async listFactsKeyset(
@@ -2896,7 +2897,8 @@ export class PostgresEngine implements BrainEngine {
     after: { createdAt: string; id: number | null } | null,
     opts?: RecallFactReadOpts,
   ): Promise<FactRow[]> {
-    return factsImpl.listFactsKeyset(unscopedExecutor(this.engineSql, 'facts: unscoped on master (EO4 inventory)'), source_id, after, opts);
+    const run = (exec: SqlExecutor) => factsImpl.listFactsKeyset(unscopedExecutor(exec, 'facts: unscoped on master (EO4 inventory)'), source_id, after, opts);
+    return opts?.excludePrivate || opts?.activeOnly === false ? this.jitOffRead(tx => run(this.engineSqlOn(tx))) : run(this.engineSql);
   }
 
   async listFactsBySession(
@@ -2904,14 +2906,15 @@ export class PostgresEngine implements BrainEngine {
     sessionId: string,
     opts?: FactListOpts,
   ): Promise<FactRow[]> {
-    return factsImpl.listFactsBySession(unscopedExecutor(this.engineSql, 'facts: unscoped on master (EO4 inventory)'), source_id, sessionId, opts);
+    const run = (exec: SqlExecutor) => factsImpl.listFactsBySession(unscopedExecutor(exec, 'facts: unscoped on master (EO4 inventory)'), source_id, sessionId, opts);
+    return opts?.excludePrivate || opts?.activeOnly === false ? this.jitOffRead(tx => run(this.engineSqlOn(tx))) : run(this.engineSql);
   }
 
   async listSupersessions(
     source_id: string,
     opts?: { since?: Date; limit?: number; visibility?: ('private' | 'world')[]; eligibility?: import('./engine.ts').FactListOpts['eligibility']; excludePrivate?: boolean },
   ): Promise<FactRow[]> {
-    return factsImpl.listSupersessions(unscopedExecutor(this.engineSql, 'facts: unscoped on master (EO4 inventory)'), source_id, opts);
+    return this.jitOffRead(tx => factsImpl.listSupersessions(unscopedExecutor(this.engineSqlOn(tx), 'facts: unscoped on master (EO4 inventory)'), source_id, opts));
   }
 
   async countUnconsolidatedFacts(source_id: string): Promise<number> {
@@ -2932,7 +2935,8 @@ export class PostgresEngine implements BrainEngine {
   }
 
   async findTrajectory(opts: import('./engine.ts').TrajectoryOpts): Promise<import('./engine.ts').TrajectoryPoint[]> {
-    return factsImpl.findTrajectory(unscopedExecutor(this.engineSql, 'facts: unscoped on master (EO4 inventory)'), opts);
+    const run = (exec: SqlExecutor) => factsImpl.findTrajectory(unscopedExecutor(exec, 'facts: unscoped on master (EO4 inventory)'), opts);
+    return opts.excludePrivate ? this.jitOffRead(tx => run(this.engineSqlOn(tx))) : run(this.engineSql);
   }
 
   async getFactsHealth(source_id: string): Promise<FactsHealth> {
@@ -3270,7 +3274,7 @@ export class PostgresEngine implements BrainEngine {
     sourceOrSources: string | readonly string[],
     opts?: { excludePrivate?: boolean },
   ): Promise<{ canonical_slug: string; source_id: string } | null> {
-    return pagesImpl.resolveSlugWithAliasDetailed(unscopedExecutor(this.engineSql, 'pages: unscoped on master (EO4 inventory)'), slug, sourceOrSources, opts);
+    return this.engineSqlRead(exec => pagesImpl.resolveSlugWithAliasDetailed(unscopedExecutor(exec, 'pages: unscoped on master (EO4 inventory)'), slug, sourceOrSources, opts));
   }
 
   async resolveAliases(
@@ -3612,14 +3616,17 @@ export class PostgresEngine implements BrainEngine {
     // SYNCHRONOUSLY on a pre-aborted signal, which would skip a chained
     // .finally and leak the counter.
     throwIfRequestAborted();
+    const signal = opts?.jitOff && opts.timeoutMs === undefined && !this._pageTransaction ? combineRequestSignal(opts.signal) : opts?.signal;
+    if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
     this.checkoutGauge.acquire('raw');
     try {
       if (opts?.jitOff || (opts?.timeoutMs !== undefined && !this._pageTransaction)) return await holdSearchConnection(async () => {
         // #6278/#11243: pipeline SET LOCAL jit = off + statement_timeout directly under timeoutMs without an unbounded needsJitOff probe.
         if (opts.timeoutMs !== undefined && !this._pageTransaction) return await runBoundedStatement<T>(this.sql, sql, params, { ...opts, timeoutMs: opts.timeoutMs }, () => this.checkoutGauge.checkedOut());
-        if (opts.jitOff && await needsJitOff(this.sql, this._pageTransaction)) return await runJitOffStatement<T>(this.sql, this._pageTransaction, sql, params, opts, (c, s, p, o) => this.runUnsafe(c, s, p, o), () => this.checkoutGauge.checkedOut());
+        if (opts.jitOff && await needsJitOff(this.sql, this._pageTransaction, signal)) return await runJitOffStatement<T>(this.sql, this._pageTransaction, sql, params, signal === opts.signal ? opts : { ...opts, signal, pipeline: !opts.signal }, (c, s, p, o) => this.runUnsafe(c, s, p, o), () => this.checkoutGauge.checkedOut(), cancelSettleMs());
+        if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
         return await retryReadOnlyAutocommit(this.sql, c => this.runUnsafe<T>(c, sql, params, opts));
-      }, opts.signal);
+      }, signal);
       return await retryReadOnlyAutocommit(this.sql, c => this.runUnsafe<T>(c, sql, params, opts));
     } finally {
       this.checkoutGauge.release('raw');
