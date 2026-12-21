@@ -1787,6 +1787,7 @@ async function embedSubBatch(
     // A guard or a cap admits one attempt per hold, so the SDK's hidden retries are off; an uncapped metered page step makes only the attempts it reserved for.
     const maxRetries = hasAIInvocationGuard() || capped ? 0 : opts?.maxRetries ?? tracker?.providerRetries;
     let sent = false;
+    const embedUsage = (r: unknown) => { const u = sdkInvocationUsage(r); return u && u.inputTokens > 0 ? u : null; };
     const callTransport = () => invokeAI({ operation: 'gateway.embed', kind: 'embedding', model: servedModel,
       maxInputTokens: ceiling, maxOutputTokens: 0, estimatedInputTokens: estimate }, () => (sent = true, _embedTransport({
       model,
@@ -1798,7 +1799,7 @@ async function embedSubBatch(
       // deadline) — shorter wins.
       abortSignal: withDefaultTimeout(opts?.abortSignal, AI_EMBED_TIMEOUT_MS),
       ...(maxRetries !== undefined ? { maxRetries } : {}),
-    })), sdkInvocationUsage, err => unbilledEmbedAttempt(recipe.id, err) ? { inputTokens: 0, outputTokens: 0 } : null);
+    })), embedUsage, err => unbilledEmbedAttempt(recipe.id, err) ? { inputTokens: 0, outputTokens: 0 } : null);
     // Carry the threaded input_type across the SDK boundary via
     // __embedInputTypeStore (the adapter strips it from providerOptions —
     // see the store's doc comment). Populated only when dimsProviderOptions
@@ -1815,8 +1816,7 @@ async function embedSubBatch(
       else recordOnTracker(tracker, { ...record, label: 'gateway.embed.failed', ...failedCallUsage(err, { inputTokens: unbilledEmbedAttempt(recipe.id, err) ? 0 : charge, outputTokens: 0 }) });
       throw err;
     }
-    const usageTokens = (result as { usage?: { tokens?: unknown } }).usage?.tokens;
-    const measured = typeof usageTokens === 'number' && Number.isFinite(usageTokens) && usageTokens > 0 ? usageTokens : null;
+    const measured = embedUsage(result)?.inputTokens ?? null;
     recordOnTracker(tracker, { ...record, label: 'gateway.embed', inputTokens: measured ?? charge, outputTokens: 0, estimated: measured === null });
 
     if (!Array.isArray(result.embeddings) || result.embeddings.length !== texts.length) {
@@ -3043,6 +3043,7 @@ export interface ChatResult {
     cache_creation_tokens: number;
     /** A1: the reasoning subset of output_tokens, when the provider reported one. */
     reasoning_tokens?: number;
+    unknown_usage?: boolean; cache_write_5m_tokens?: number; cache_write_1h_tokens?: number; cache_write_ttl?: '5m' | '1h';
   };
   /** "provider:modelId" string of the model that actually answered. */
   model: string;
@@ -3070,6 +3071,7 @@ export interface ChatOpts {
   messages: ChatMessage[];
   tools?: ChatToolDef[];
   maxTokens?: number;
+  maxRetries?: number;
   /**
    * Sampling temperature, threaded verbatim to the AI SDK call. Left unset
    * the provider's default applies; eval judges pin `0` (the official
@@ -3696,11 +3698,7 @@ async function chatAdmitted(opts: ChatOpts, admitted: {
   // would reject the schema is never sent one; a declared backend that
   // ignores it just returns unconstrained text, which the caller's parse
   // lane already handles. Native + claude-cli lanes never see the field.
-  // A declared backend that REJECTS it at call time (older Ollama build,
-  // strict proxy) gets one schemaless retry below and is remembered in
-  // `structuredOutputRejected` on the gateway state — the same memory
-  // expand() keeps — so the caller's own retry lanes don't re-pay the
-  // rejection and turn every call into a permanent provider_error.
+  // Remember schema rejection even when the caller must reserve its own retry.
   const output = opts.responseSchema
     && recipe.implementation === 'openai-compatible'
     && recipeSupportsStructuredOutputs(recipe)
@@ -3708,6 +3706,7 @@ async function chatAdmitted(opts: ChatOpts, admitted: {
     ? jsonSchemaOutput(opts.responseSchema)
     : undefined;
 
+  const effectiveMaxRetries = hasAIInvocationGuard() || tracker?.cap !== undefined ? 0 : opts.maxRetries ?? tracker?.providerRetries;
   const generate = (out: typeof output) => (lane
     ? (args: any) => _generateTextTransport({ ...args, maxRetries: 0 })
     : (args: any) => guardedGeneration(modelStr, _generateTextTransport, args, cacheWriteTtl))({
@@ -3725,8 +3724,7 @@ async function chatAdmitted(opts: ChatOpts, admitted: {
     abortSignal: withDefaultTimeout(opts.abortSignal, opts.timeoutMs ?? AI_CHAT_TIMEOUT_MS),
     providerOptions: Object.keys(providerOptions).length > 0 ? providerOptions : undefined,
     ...(requestHeaders ? { headers: requestHeaders } : {}),
-    // PR 4 (Wave B incremental derivation, transcripts): a metered page step sees every attempt it pays for.
-    ...(tracker?.providerRetries !== undefined ? { maxRetries: tracker.providerRetries } : {}),
+    ...(effectiveMaxRetries !== undefined ? { maxRetries: effectiveMaxRetries } : {}),
   });
 
   try {
@@ -3736,6 +3734,7 @@ async function chatAdmitted(opts: ChatOpts, admitted: {
     } catch (err) {
       if (!output || isAIInvocationPolicyError(err) || !isStructuredOutputRejection(err)) throw err;
       gw().structuredOutputRejected.add(recipe.id);
+      if (effectiveMaxRetries === 0) throw err;
       // Failure class only: a provider's error text can echo the request URL or a key.
       console.warn(
         `[ai.gateway] ${recipe.id} rejected response_format json_schema; retrying without a schema ` +
@@ -3796,6 +3795,7 @@ async function chatAdmitted(opts: ChatOpts, admitted: {
       cache_read_tokens: normalized.cacheReadTokens,
       cache_creation_tokens: normalized.cacheWriteTokens,
       ...(typeof reasoningTokens === 'number' && Number.isFinite(reasoningTokens) ? { reasoning_tokens: reasoningTokens } : {}),
+      ...(normalized.unknownUsage ? { unknown_usage: true } : {}), ...(normalized.hasExplicitCacheWriteSplit ? { cache_write_5m_tokens: normalized.cacheWrite5mTokens, cache_write_1h_tokens: normalized.cacheWrite1hTokens } : {}), ...(cacheWriteTtl && normalized.cacheWriteTokens > 0 ? { cache_write_ttl: cacheWriteTtl } : {}),
     };
     // #4218 success boundary: durable usage ledger (fire-and-forget, fail-open).
     // A batch-lane answer is paid and recorded once, at its batch's settlement.
