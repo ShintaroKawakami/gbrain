@@ -18,6 +18,7 @@
  */
 
 import { normalizeSlug } from '../core/utils.ts';
+import { proposalKey } from '../core/cycle/propose-takes.ts';
 import { isWriteTargetContained, isHostAbsolutePath, msysToNativePath } from '../core/path-confine.ts';
 import { resolveSourceLocalFilePath } from '../core/markdown.ts';
 import { scannerSlugRootMode } from '../core/write-through.ts';
@@ -529,6 +530,29 @@ async function cmdCalibration(engine: BrainEngine, args: string[]): Promise<void
  * Before this command existed the dispatcher parsed `propose` as a page slug
  * and printed "No takes on propose." with exit 0 — a dead-end queue.
  */
+const TAKE_QUOTE_DISPLAY_CHARS = 240;
+
+/**
+ * Display lines for a pending proposal's source excerpt (evidence.type === 'take_proposal_quote').
+ * `currentKey` is proposalKey() of the page's current body (undefined = page missing).
+ * Returns '' when the row has no such evidence.
+ */
+export function formatTakeQuoteEvidence(evidence: unknown, currentKey: string | undefined): string {
+  let ev = evidence;
+  if (typeof ev === 'string') {
+    try { ev = JSON.parse(ev); } catch { return ''; }
+  }
+  if (!ev || typeof ev !== 'object') return '';
+  const rec = ev as Record<string, unknown>;
+  if (rec.type !== 'take_proposal_quote' || typeof rec.quote !== 'string' || rec.quote.length === 0) return '';
+  const shown = rec.quote.length > TAKE_QUOTE_DISPLAY_CHARS ? `${rec.quote.slice(0, TAKE_QUOTE_DISPLAY_CHARS)}…` : rec.quote;
+  let out = `  Evidence: "${shown}"\n`;
+  if (currentKey === undefined || currentKey !== rec.content_hash) {
+    out += '  ⚠ page changed since this proposal — the excerpt may no longer match the current page\n';
+  }
+  return out;
+}
+
 async function cmdPropose(engine: BrainEngine, args: string[], sourceId: string): Promise<void> {
   const json = flagPresent(args, '--json');
   // GBRA-130 A-25: pages propose_takes held with a failure tombstone after
@@ -641,6 +665,16 @@ async function cmdPropose(engine: BrainEngine, args: string[], sourceId: string)
     return;
   }
   console.log(`# Pending take proposals (${pending.length})\n`);
+  // Current proposal keys of the listed pages, to flag excerpts whose page changed since proposal time.
+  const currentKeys = new Map<string, string>();
+  const slugs = [...new Set(pending.filter(p => p.status === 'pending').map(p => p.page_slug))];
+  if (slugs.length > 0) {
+    const pageRows = await engine.executeRaw<{ slug: string; compiled_truth: string | null }>(
+      `SELECT slug, compiled_truth FROM pages WHERE source_id = $1 AND slug = ANY($2::text[])`,
+      [sourceId, slugs],
+    );
+    for (const row of pageRows) currentKeys.set(row.slug, proposalKey(row.compiled_truth ?? ''));
+  }
   for (const p of pending) {
     if (p.status === 'evidence_pending' || p.status === 'evidence_accepting') {
       let evidence: unknown = p.evidence;
@@ -665,7 +699,8 @@ async function cmdPropose(engine: BrainEngine, args: string[], sourceId: string)
     }
     const w = Number(p.weight).toFixed(2);
     const domain = p.domain ? ` • ${p.domain}` : '';
-    console.log(`#${p.id} ${p.page_slug} [${p.kind} • ${p.holder} • w=${w}${domain}]\n  ${p.claim_text}\n`);
+    const quoteLines = formatTakeQuoteEvidence(p.evidence, currentKeys.get(p.page_slug));
+    console.log(`#${p.id} ${p.page_slug} [${p.kind} • ${p.holder} • w=${w}${domain}]\n  ${p.claim_text}\n${quoteLines}`);
   }
   if (!pending.some(p => p.status === 'evidence_accepting')) {
     console.log('Accept with `gbrain takes propose --accept <id>`; reject with `--reject <id>`.');
