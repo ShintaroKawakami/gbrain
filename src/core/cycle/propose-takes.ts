@@ -73,7 +73,7 @@ import { guestSourceExclusionSql } from '../guests/derived.ts';
  * verdicts in `take_proposals` (composite key includes prompt_version) stay
  * valid as audit history; new runs re-spend LLM tokens on every page.
  */
-export const PROPOSE_TAKES_PROMPT_VERSION = 'v0.36.1.0-tuned-cat15-kinds4736';
+export const PROPOSE_TAKES_PROMPT_VERSION = 'v0.36.1.0-tuned-cat15-kinds4736-quote';
 
 /**
  * Sentinel claim_text for the tombstone row written when a page extracts
@@ -143,6 +143,7 @@ For each gradeable claim, output a JSON object with:
 - weight       (number 0..1 inferred from hedging language: 'I bet'/'strong conviction'=0.7-0.85,
                 'I think'/'moderate conviction'=0.5-0.7, 'maybe'/'I'd guess'=0.3-0.5)
 - domain       (short tag — e.g. 'tactics', 'macro', 'hiring', 'geography', 'pricing')
+- quote        (string, <=240 chars: copy EXACTLY a contiguous span of the PAGE PROSE that supports this claim; no paraphrase; omit or empty if no exact span supports it)
 
 Output ONLY a JSON array of these objects. No prose. No commentary. If no
 gradeable claims, return [].
@@ -169,6 +170,8 @@ export interface ProposedTake {
    * wins over the requested model for take_proposals.model_id provenance.
    */
   served_model?: string;
+  /** Exact contiguous span of the page prose supporting the claim (verified against the body before storing). */
+  quote?: string;
 }
 
 /**
@@ -703,6 +706,46 @@ function carriesLaterTakes(text: string): boolean {
   return false;
 }
 
+const TAKE_QUOTE_MAX_CHARS = 400;
+
+/** Collapse whitespace runs to one space, keeping a map from normalized index to original index. */
+function normalizeWithMap(text: string): { norm: string; map: number[] } {
+  let norm = '';
+  const map: number[] = [];
+  let prevSpace = false;
+  for (let i = 0; i < text.length; i++) {
+    const isSpace = /\s/.test(text[i]);
+    if (isSpace && prevSpace) continue;
+    norm += isSpace ? ' ' : text[i];
+    map.push(i);
+    prevSpace = isSpace;
+  }
+  return { norm, map };
+}
+
+/**
+ * Keep a proposal's quote only when it appears in the page body (whitespace-normalized).
+ * Returns the quote plus its char span in the original body, or null.
+ */
+export function locateQuote(body: string, quote: string | undefined): { quote: string; start: number; end: number } | null {
+  if (!quote) return null;
+  const q = quote.replace(/\s+/g, ' ').trim();
+  if (!q) return null;
+  const { norm, map } = normalizeWithMap(body);
+  const at = norm.indexOf(q);
+  if (at < 0) return null;
+  const start = map[at];
+  const end = map[at + q.length - 1] + 1;
+  return { quote: q, start, end };
+}
+
+/** JSON value stored in take_proposals.evidence for an ordinary pending proposal. */
+export function buildTakeQuoteEvidence(body: string, quote: string | undefined, contentHash: string): Record<string, unknown> | null {
+  const hit = locateQuote(body, quote);
+  if (!hit) return null;
+  return { version: 1, type: 'take_proposal_quote', quote: hit.quote, content_hash: contentHash, start: hit.start, end: hit.end };
+}
+
 function takesOf(parsed: unknown): ProposedTake[] {
   const arr = Array.isArray(parsed) ? parsed : [parsed];
   const out: ProposedTake[] = [];
@@ -719,7 +762,9 @@ function takesOf(parsed: unknown): ProposedTake[] {
     const weightRaw = typeof r.weight === 'number' ? r.weight : 0.5;
     const weight = Math.max(0, Math.min(1, weightRaw));
     const domain = typeof r.domain === 'string' && r.domain.length > 0 ? r.domain : undefined;
-    out.push({ claim_text, kind, holder, weight, domain });
+    const quoteRaw = typeof r.quote === 'string' ? r.quote.trim() : '';
+    const quote = quoteRaw.length > 0 && quoteRaw.length <= TAKE_QUOTE_MAX_CHARS ? quoteRaw : undefined;
+    out.push(quote ? { claim_text, kind, holder, weight, domain, quote } : { claim_text, kind, holder, weight, domain });
   }
   return out;
 }
@@ -1122,8 +1167,8 @@ class ProposeTakesPhase extends BaseCyclePhase {
         const inserted = await engine.executeRaw<{ id: number }>(
           `INSERT INTO take_proposals
              (source_id, page_slug, content_hash, prompt_version, proposal_run_id,
-              claim_text, kind, holder, weight, domain, dedup_against_fence_rows, model_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text::jsonb, $12)
+              claim_text, kind, holder, weight, domain, dedup_against_fence_rows, model_id, evidence)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text::jsonb, $12, $13::text::jsonb)
            ON CONFLICT (source_id, page_slug, content_hash, prompt_version, md5(claim_text)) DO NOTHING
            RETURNING id`,
           [
@@ -1141,6 +1186,10 @@ class ProposeTakesPhase extends BaseCyclePhase {
             // #4737: prefer the response-derived model (what actually
             // answered) over the requested one for provenance.
             p.served_model ?? modelId,
+            (() => {
+              const ev = buildTakeQuoteEvidence(body, p.quote, ch);
+              return ev ? JSON.stringify(ev) : null;
+            })(),
           ],
         );
         result.proposals_inserted += inserted.length;
