@@ -246,7 +246,9 @@ interface BodyLookup {
 }
 
 export function bodyLookup(ref: EntityRef, globalBasename: boolean, pageRelative: string[]): BodyLookup | undefined {
-  if (ref.needsResolution) {
+  // JTT #2336: generic slash paths carry exactPath instead of needsResolution. They still need this
+  // slugified / path-suffix lookup, or `[[dir/Raw Name]]` links stop resolving (upstream #1964).
+  if (ref.needsResolution || ref.exactPath) {
     const path = ref.slug.includes('/') ? slugifyPath(ref.slug) : '';
     if (path.includes('/')) {
       return { name: path.slice(path.lastIndexOf('/') + 1), filter: s => s === path || s.endsWith(`/${path}`) };
