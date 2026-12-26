@@ -52,6 +52,7 @@ export const SECTIONS: DocSection[] = [
       { title: "Grok Bot", path: "docs/guides/grok-bot.md", description: "Recommended: keep the brain on your computer, publish it with `gbrain mcp expose --funnel`, grant the Bot a client and install the thin CLI; local in-Bot memory as the no-host alternative. Native skill activation, shared-computer trust and dated evidence.", includeInFull: false },
       { title: "Muse personal agent", path: "docs/guides/muse.md", description: "Verify durable storage first; connect Muse to your published brain (`gbrain mcp expose --funnel` + thin CLI) or add local explicit memory with provenance alongside Muse's native memory; distinguish Muse Code and unverified native MCP.", includeInFull: false },
       { title: "Inside an existing agent", path: "docs/guides/in-agent-setup.md", description: "Isolated setup, absolute launcher, receipts, keyless maintenance, complete private backup and safe restoration.", includeInFull: false },
+      { title: "Inside an app", path: "docs/guides/inside-an-app.md", description: "For an app that ships a pinned gbrain and runs `gbrain serve` for its users: self-upgrade off, one home and a clean environment per brain, one server per brain, windowed reads, and backup, restore and rollback.", includeInFull: false },
       { title: "Owner turns in a shared room", path: "docs/guides/rooms.md", description: "Declare the group chat an answer goes into (X-Gbrain-Room, _meta.room, a room argument): the owner's read is unchanged and every page and fact is marked room_access with whether the room could have read it; reasons, notices, who may ask, and keeping raw results out of the group transcript.", includeInFull: false },
       { title: "Guest notes", path: "docs/guides/guest-notes.md", description: "Keep what outside guests in a group chat say apart from your own pages: a database-only guest source (`gbrain guests init`), the writer list, how the broker saves a note with its sender and group, the warning every read shows, `gbrain guests promote`, `gbrain guests grant-owner-clients` and the guest_source doctor check.", includeInFull: false },
       { title: "Portable profile", path: "docs/guides/profile.md", description: "Save your sizes, diet, allergies and constraints with remember --facet; any connected agent reads them with context_pack {profile: true} or gbrain profile, scoped to the caller (a member reads only its own).", includeInFull: false },
@@ -154,6 +155,12 @@ export const SECTIONS: DocSection[] = [
         path: "docs/ENGINES.md",
       },
       {
+        title: "docs/architecture/rust-roadmap.md",
+        description: "Current public Rust roadmap: supported PostgreSQL and PGLite engines, why the PostgreSQL Rust accelerator was shelved, legacy rust/ addon vs active standalone rust-next/ engine, merged milestones, remaining work, reproducible benchmark scopes, and how to contribute.",
+        path: "docs/architecture/rust-roadmap.md",
+        includeInFull: false,
+      },
+      {
         title: "docs/reference/engines-internals.md",
         description: "Engine internals and operator reference: engine-sql domains, Postgres RLS SQL recipes, openEngine embedded-host API, canonical schema sources, pool diagnostics, JSONB rules, and experimental Rust engine shell and shadow mode.",
         path: "docs/reference/engines-internals.md",
@@ -176,6 +183,13 @@ export const SECTIONS: DocSection[] = [
         description:
           "Move a PGLite brain to Postgres with its history: --url-env target setup, plan (exit 3) then --yes --expect, status/resume/rollback, what moves vs stays on this computer, recovery by error code.",
         path: "docs/guides/move-to-postgres.md",
+        includeInFull: false,
+      },
+      {
+        title: "docs/guides/pooled-postgres-operations.md",
+        description:
+          "Multi-process pooled Postgres 16 + PgBouncer operations: search-outcome buckets, dual-denominator per-1,000 comparable-search cancellation normalization, independent per-workaround retirement gates, and the parameterized topology regression profile.",
+        path: "docs/guides/pooled-postgres-operations.md",
         includeInFull: false,
       },
       {
@@ -573,6 +587,13 @@ export const SECTIONS: DocSection[] = [
     heading: "Contributing",
     optional: true,
     entries: [
+      {
+        title: "docs/guides/reporting-bugs-with-an-agent.md",
+        description:
+          "How to report and fix GBrain bugs with a coding agent: what to check before filing, how to validate a fix, report order, and follow-up.",
+        path: "docs/guides/reporting-bugs-with-an-agent.md",
+        includeInFull: false,
+      },
       {
         title: "docs/TESTING.md",
         description:

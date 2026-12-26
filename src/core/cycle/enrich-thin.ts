@@ -49,6 +49,7 @@ import { utcDate } from './cycle-date.ts';
 import { resolveOwnerContactAnchor, type OwnerContactAnchor } from '../enrich/owner-contact.ts';
 import { DEFAULT_THIN_THRESHOLD } from '../enrich/thin.ts';
 import { isAvailable } from '../ai/gateway.ts';
+import { withAIAttribution } from '../ai/invocation-guard.ts';
 import { listSources } from '../sources-ops.ts';
 import {
   runEnrichCore,
@@ -384,7 +385,7 @@ export async function runPhaseEnrichThin(
       await writeDailySpend(engine, daily);
     }
     try {
-      const r = await (opts.enrichCore ?? runEnrichCore)(engine, {
+      const r = await withAIAttribution({ source_id: src.id }, () => (opts.enrichCore ?? runEnrichCore)(engine, {
         sourceId: src.id,
         types: cfg.types,
         order,
@@ -394,7 +395,7 @@ export async function runPhaseEnrichThin(
         model: cfg.model,
         dryRun: opts.dryRun,
         maxCostUsd: perSourceCap,
-      }, opts.signal);
+      }, opts.signal));
       perSourceResults[src.id] = r;
       totalSpent += r.spent_usd ?? 0;
       if (!opts.dryRun) {
@@ -407,6 +408,7 @@ export async function runPhaseEnrichThin(
       // on so a cheap source isn't starved by an expensive earlier one.
       if (totalSpent >= cfg.maxTotalCostUsd) break;
     } catch (err) {
+      if (opts.signal?.aborted) throw err;
       if (err instanceof BudgetExhausted) {
         // Defensive: runEnrichCore returns partial on budget rather than throwing.
         continue;
@@ -423,17 +425,19 @@ export async function runPhaseEnrichThin(
     }
   }
 
-  const totals = { enriched: 0, skipped_insufficient: 0, skipped_evidence_narrowed: 0, sources_processed: 0 };
+  const totals = { enriched: 0, failed: 0, skipped_insufficient: 0, skipped_evidence_narrowed: 0, sources_processed: 0 };
   for (const r of Object.values(perSourceResults)) {
     if (!r.error) totals.sources_processed++;
     totals.enriched += r.pages_enriched;
+    totals.failed += r.pages_failed;
     totals.skipped_insufficient += r.pages_skipped_insufficient;
     totals.skipped_evidence_narrowed += r.pages_skipped_evidence_narrowed ?? 0;
   }
 
   const anyError = Object.values(perSourceResults).some((r) => r.error);
-  const status = anyError ? 'warn' : 'ok';
-  const summary = `${totals.enriched} page(s) enriched across ${totals.sources_processed}/${sources.length} sources, ~$${totalSpent.toFixed(4)} spent`;
+  const status = anyError || totals.failed > 0 ? 'warn' : 'ok';
+  const failures = totals.failed > 0 ? `, ${totals.failed} failed` : '';
+  const summary = `${totals.enriched} page(s) enriched across ${totals.sources_processed}/${sources.length} sources${failures}, ~$${totalSpent.toFixed(4)} spent`;
 
   return {
     phase: 'enrich_thin',
@@ -444,6 +448,7 @@ export async function runPhaseEnrichThin(
       sources_count: sources.length,
       sources_processed: totals.sources_processed,
       pages_enriched: totals.enriched,
+      ...(totals.failed > 0 ? { pages_failed: totals.failed } : {}),
       pages_skipped_insufficient: totals.skipped_insufficient,
       pages_skipped_evidence_narrowed: totals.skipped_evidence_narrowed,
       spent_usd: totalSpent,

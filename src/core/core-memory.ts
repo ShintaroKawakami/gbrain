@@ -16,8 +16,10 @@
  */
 import { createHash } from 'node:crypto';
 import type { BrainEngine } from './engine.ts';
+import { withEngineScope } from './engine-scope.ts';
 import { sanitizeRemoteBody } from './remote-body.ts';
-import { privatePagesFilterForCaller, remoteReadFloorSql } from './search/private-visibility.ts';
+import { currentOwnerOnlyForm, privatePagesFilterForCaller, remoteReadFloorSql } from './search/private-visibility.ts';
+import { ownerOnlyPageSql } from './access/owner-only.ts';
 import { quarantineFilterFragment } from './quarantine.ts';
 import { compareTrust, OWNER_TIER_FLOOR, type TrustTier } from './trust/tier.ts';
 import type { ReadEligibility } from './eligibility/policy.ts';
@@ -304,6 +306,18 @@ export async function listCorePages(exec: RawExec, opts: ListCorePagesOpts = {})
   return pages;
 }
 
+/**
+ * Which always-loaded pages of these sources are not owner-only, as a digest for the core cache identity, so a cached page
+ * that drops out changes it: a page becomes owner-only without an edit of its own when an input it was made from is
+ * recorded, or its source is marked.
+ */
+export async function coreMembersDigest(engine: BrainEngine, sourceIds: readonly string[]): Promise<string> {
+  const [row] = await withEngineScope(engine, () => engine.executeRaw<{ digest: string | null }>(
+    `SELECT md5(string_agg(p.id::text, ',' ORDER BY p.id)) AS digest FROM pages p
+      WHERE p.deleted_at IS NULL AND p.frontmatter @> $2::text::jsonb AND p.source_id = ANY($1::text[]) AND NOT ${ownerOnlyPageSql('p', currentOwnerOnlyForm())}`, [[...sourceIds], '{"always_load": true}']));
+  return row?.digest ?? 'none';
+}
+
 /** The sources a session sees: `default` plus the session source. */
 export function sessionCoreSources(sessionSourceId: string | null | undefined, allowed?: readonly string[] | null): string[] {
   const wanted = [...new Set(['default', sessionSourceId || 'default'])];
@@ -376,19 +390,21 @@ export function coreNoticeLine(n: { source_id: string; slug: string; revision: s
 
 /** The block a session receives; empty text when core is disabled or empty. */
 export async function loadCoreBlock(engine: BrainEngine, opts: LoadCoreBlockOpts = {}): Promise<CoreBlock & { enabled: boolean; activation_withheld?: number }> {
-  const settings = opts.settings ?? await readCoreSettings(engine);
-  if (!settings.enabled) {
-    return { text: '', chars_used: 0, chars_limit: settings.maxChars, pages: [], truncated: false, omitted: [], revision: 'disabled', enabled: false };
-  }
-  const sourceIds = sessionCoreSources(opts.sessionSourceId, opts.allowedSources ?? null);
-  const eligibility = opts.eligibility ?? await proactiveEligibility({ engine }, 'core_delivery');
-  const all = await listCorePages(engine, { sourceIds, excludePrivate: opts.excludePrivate ?? true, forCaller: opts.forCaller, eligibility, remote: opts.remote });
-  const listed = all.filter(p => !p.suppressed);
-  const suppressed = all.filter(p => p.suppressed).map(p => ({ source_id: p.source_id, slug: p.slug, family: 'unconfirmed agent-written instruction (gbrain trust review)' }));
-  const { pages, withheld } = await applyCoreSensitivity(listed);
-  const notices = opts.notices ?? (listed.length ? (await pendingCoreNotices(engine, sourceIds)).map(coreNoticeLine) : []);
-  return { ...renderCoreBlock(pages, { maxChars: settings.maxChars, notices, withheld: [...withheld, ...suppressed] }), enabled: true,
-    ...(suppressed.length ? { activation_withheld: suppressed.length } : {}) };
+  return withEngineScope(engine, async () => {
+    const settings = opts.settings ?? await readCoreSettings(engine);
+    if (!settings.enabled) {
+      return { text: '', chars_used: 0, chars_limit: settings.maxChars, pages: [], truncated: false, omitted: [], revision: 'disabled', enabled: false };
+    }
+    const sourceIds = sessionCoreSources(opts.sessionSourceId, opts.allowedSources ?? null);
+    const eligibility = opts.eligibility ?? await proactiveEligibility({ engine }, 'core_delivery');
+    const all = await listCorePages(engine, { sourceIds, excludePrivate: opts.excludePrivate ?? true, forCaller: opts.forCaller, eligibility, remote: opts.remote });
+    const listed = all.filter(p => !p.suppressed);
+    const suppressed = all.filter(p => p.suppressed).map(p => ({ source_id: p.source_id, slug: p.slug, family: 'unconfirmed agent-written instruction (gbrain trust review)' }));
+    const { pages, withheld } = await applyCoreSensitivity(listed);
+    const notices = opts.notices ?? (listed.length ? (await pendingCoreNotices(engine, sourceIds)).map(coreNoticeLine) : []);
+    return { ...renderCoreBlock(pages, { maxChars: settings.maxChars, notices, withheld: [...withheld, ...suppressed] }), enabled: true,
+      ...(suppressed.length ? { activation_withheld: suppressed.length } : {}) };
+  });
 }
 
 /** Brain-wide accounting used by the write-path guard and `gbrain core status`. */

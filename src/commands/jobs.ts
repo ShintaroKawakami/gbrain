@@ -35,7 +35,7 @@ import { makeReindexHandler } from '../core/minions/handlers/reindex.ts';
 import { repairJsonbHandler } from '../core/minions/handlers/repair-jsonb.ts';
 import { makeSyncRetryFailedHandler } from '../core/minions/handlers/sync-retry-failed.ts';
 import { makeSyncHandler } from '../core/minions/handlers/sync.ts';
-import { makeUnifyTypesHandler } from '../core/minions/handlers/unify-types.ts';
+import { CHECKED_UNIFY_TYPES_JOB, makeUnifyTypesHandler } from '../core/minions/handlers/unify-types.ts';
 import { runJobsAuthorizeLegacy } from './jobs/authorize-legacy.ts';
 import { runJobsSubmit } from './jobs/submit.ts';
 import { runJobsWait } from './jobs/wait.ts';
@@ -377,13 +377,13 @@ OPTIONS
   watch: `gbrain jobs watch — live queue dashboard
 
 USAGE
-  gbrain jobs watch [--json] [--follow] [--refresh-ms=N]
+  gbrain jobs watch [--json] [--follow] [--refresh-ms N]
 
 OPTIONS
   --json           JSON snapshots instead of the human dashboard
   --follow         Keep refreshing (default: on for TTY, off otherwise)
-  --refresh-ms=N   Refresh cadence in ms (default 1000). Equals form only —
-                   'watch' does not accept a space-separated value.
+  --refresh-ms N   Refresh cadence in ms (default 1000, minimum 100).
+                   Accepts --refresh-ms N or --refresh-ms=N.
 `,
   'authorize-legacy': `gbrain jobs authorize-legacy — review old queued work locally
 
@@ -435,12 +435,12 @@ EXIT CODES
   prune: `gbrain jobs prune — delete old terminal jobs
 
 USAGE
-  gbrain jobs prune [--older-than 30d] [--dry-run]
+  gbrain jobs prune [--older-than 30d] [--dry-run] [--allow-bulk-purge]
 
 OPTIONS
-  --older-than AGE  Delete completed/failed/dead/cancelled jobs older than
-                    AGE in days (default 30d; bare N or Nd — hour forms
-                    are not supported)
+  --older-than AGE  Delete completed, dead, and cancelled jobs across every
+                    queue older than AGE in days (default 30d; bare N or Nd;
+                    failed jobs are kept)
   --dry-run         Report what would be deleted without deleting
 `,
 };
@@ -604,7 +604,7 @@ export async function registerBuiltinHandlers(
   // IngestionEvent payloads from the daemon's dispatcher (file-watcher,
   // inbox-folder, cron-scheduler sources) and from serve --http's
   // POST /ingest route (webhook source). Routes through importFromContent
-  // to land as a brain page under inbox/YYYY-MM-DD-<hash6> (or the
+  // to land as a brain page under inbox/YYYY-MM-DD-<hash16> (or the
   // caller-provided slug).
   // ============================================================
   const { makeIngestCaptureHandler } = await import('../core/minions/handlers/ingest-capture.ts');
@@ -662,6 +662,7 @@ export async function registerBuiltinHandlers(
   worker.register('extract-timeline-from-meetings', makeExtractTimelineFromMeetingsHandler(engine));
   registerBuiltinJob(worker, engine, 'embed-catch-up', makeEmbedCatchUpHandler(engine));
   worker.register('unify-types', makeUnifyTypesHandler(engine));
+  worker.register(CHECKED_UNIFY_TYPES_JOB, makeUnifyTypesHandler(engine));
 
   // v0.42.0.0 SkillOpt Minion handler — for --background CLI invocations.
   // PROTECTED by name so MCP submission rejects (only trusted CLI can

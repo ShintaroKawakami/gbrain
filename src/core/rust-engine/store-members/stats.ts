@@ -20,7 +20,7 @@ import { computeAnomaliesFromBuckets, type CohortDayRow, type CohortTodayRow } f
 import { effectiveLinkExtractorWatermark } from '../../link-extraction-watermark.ts';
 import { loadOrphanPolicyOverrides, shouldExcludeFromOrphanReporting } from '../../orphan-policy.ts';
 import { resolveEntityTypes } from '../../schema-pack/entity-types.ts';
-import { loadTimelineGradedPredicate } from '../../timeline-grading.ts';
+import { loadTimelineGrading } from '../../timeline-grading.ts';
 import { withDates } from '../store-codec.ts';
 import type { StoreBrain } from '../store.ts';
 import { refuseMember, requireTextColumn, storeCall, takeOptions, type StoreMember } from './common.ts';
@@ -93,9 +93,9 @@ export const getHealth: StoreMember<[opts?: ScopeOpts], BrainHealth> = async (br
   const scope = statsScope('getHealth', opts);
   await requireTextColumn(brain, 'getHealth');
   const deps = { getConfig: (key: string) => getConfig(brain, key) };
-  const [orphanOverrides, isTimelineGraded, entityTypes] = await Promise.all([
+  const [orphanOverrides, timelineGrading, entityTypes] = await Promise.all([
     loadOrphanPolicyOverrides(deps),
-    loadTimelineGradedPredicate(deps),
+    loadTimelineGrading(deps),
     resolveEntityTypes(entityTypeEngine(brain), scope),
   ]);
   const h: StoreHealth = await storeCall({ member: 'getHealth' }, () =>
@@ -114,7 +114,7 @@ export const getHealth: StoreMember<[opts?: ScopeOpts], BrainHealth> = async (br
     if (shouldExcludeFromOrphanReporting(page.slug, orphanOverrides, { type: page.type })) continue;
     linkablePageCount += 1;
     if (page.islanded) orphanPages += 1;
-    if (!isTimelineGraded(page.type)) continue;
+    if (!timelineGrading.isGraded(page.type)) continue;
     timelineGradedCount += 1;
     if (page.has_timeline) linkableTimelinePages += 1;
   }
@@ -152,6 +152,7 @@ export const getHealth: StoreMember<[opts?: ScopeOpts], BrainHealth> = async (br
     embed_coverage_score: embedCoverageScore,
     link_density_score: linkDensityScore,
     timeline_coverage_score: timelineCoverageScore,
+    timeline_graded_scope: timelineGrading.scope,
     no_orphans_score: noOrphansScore,
     no_dead_links_score: noDeadLinksScore,
   };
@@ -230,6 +231,9 @@ export const findAnomalies: StoreMember<[opts: AnomaliesOpts], AnomalyResult[]> 
   const lookbackDays = Math.max(1, (o.lookback_days as number | undefined) ?? 30);
   const sinceIso = (o.since as string | undefined) ?? new Date().toISOString().slice(0, 10);
   const sinceDate = new Date(sinceIso + 'T00:00:00Z');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(sinceIso) || Number.isNaN(sinceDate.getTime()) || sinceDate.toISOString().slice(0, 10) !== sinceIso) {
+    throw new RangeError('Invalid Date');
+  }
   const sinceEnd = new Date(sinceDate.getTime() + DAY_MS);
   const baselineStart = new Date(sinceDate.getTime() - lookbackDays * DAY_MS);
   // The same RangeError PGLite throws while binding an invalid date.
