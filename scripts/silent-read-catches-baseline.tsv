@@ -1891,6 +1891,9 @@ src/core/synopsis-sweep.ts#readLastSynopsisSweep	catch_empty	1
 src/core/tailscale.ts#findTailscaleBinary<anon@2>	catch_empty	1
 src/core/take-proposals.ts#acceptProposal	capability_refusal_swallowed	1
 src/core/take-proposals.ts#acceptProposal	catch_empty	1
+src/core/take-proposals.ts#restoreEntitylessProposalIfSettled	capability_refusal_swallowed	2	JTT entityless review (already on v0.60.843.0): an unreadable request state keeps the claim, a failed release is retried by the next accept
+src/core/take-proposals.ts#restoreEntitylessProposalIfSettled	catch_empty	1	JTT entityless review (already on v0.60.843.0): an unreadable request state keeps the claim, a failed release is retried by the next accept
+src/core/take-proposals.ts#restoreEntitylessProposalIfSettled	promise_catch_empty	1	JTT entityless review (already on v0.60.843.0): an unreadable request state keeps the claim, a failed release is retried by the next accept
 src/core/temporal-edges-upgrade-notice.ts#temporalEdgesUpgradeNotice	catch_empty	1
 src/core/think/decide.ts#startThinkDecide	promise_catch_empty	1
 src/core/think/pages-budget.ts#readThinkPagesBudget>read	promise_catch_empty	1
