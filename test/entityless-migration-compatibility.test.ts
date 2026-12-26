@@ -153,6 +153,18 @@ for (const backend of testBackends()) describe(`entityless migration compatibili
     expect(await schemaShape()).toBe(referenceShape);
   });
 
+  test('a lost schema migration lock stops the run before the collided set', async () => {
+    await stampJtt351();
+    const lost = Object.create(engine) as BrainEngine;
+    lost.holdSchemaMigrationLock = run => run(async () => { throw new Error('schema migration lock lost'); });
+    await expect(runMigrations(lost)).rejects.toThrow('schema migration lock lost');
+    expect(await clockTableExists()).toBe(false);
+    expect(await markerValue()).toBeNull();
+    expect(await engine.getConfig('version')).toBe(String(JTT_PREVIOUS_STAMP));
+    expect((await runMigrations(engine)).current).toBe(JTT);
+    expect(await schemaShape()).toBe(referenceShape);
+  });
+
   test('stopping right after the marker commits finishes on the next run without re-flowing upstream v351', async () => {
     await stampJtt351();
     expect(await applyCollidedUpstreamMigrations(engine)).toBe(true);

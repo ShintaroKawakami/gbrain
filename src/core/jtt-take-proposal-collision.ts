@@ -1,4 +1,5 @@
 import type { BrainEngine } from './engine.ts';
+import { assertSchemaMigrationLockHeld } from './schema-migration-lock.ts';
 import type { Migration } from './schema-migrations/types.ts';
 import { v351 as upstreamV351 } from './schema-migrations/v351-conversation-publication-clock.ts';
 
@@ -27,6 +28,7 @@ export async function applyCollidedUpstreamMigrations(engine: BrainEngine, colli
   for (const m of collided) {
     if (m.handler || m.transaction === false || m.sqlFor) throw new Error(`[jtt] upstream v${m.version} (${m.name}) cannot be applied in one transaction with its marker; port it by hand`);
   }
+  await assertSchemaMigrationLockHeld();
   await engine.transaction(async tx => {
     for (const m of collided) await tx.runMigration(m.version, m.sql);
     await tx.executeRaw(`INSERT INTO config (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, [JTT_UPSTREAM_APPLIED_MARKER, new Date().toISOString()]);

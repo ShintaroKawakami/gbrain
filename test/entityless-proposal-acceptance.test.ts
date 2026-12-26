@@ -501,6 +501,18 @@ test('target revision changes and unavailable owners refuse without claiming a r
   expect(await engine.executeRaw("SELECT id FROM persistence_requests WHERE slug=$1", [ownerUnavailable.page_slug])).toHaveLength(0);
 }));
 
+test('an explicit directory on a managed source without a registered checkout refuses acceptance', async () => isolated(async () => {
+  await seedTarget();
+  const proposal = await seedProposal();
+  await engine.executeRaw('UPDATE persistence_brain SET enabled=true');
+  await engine.setConfig('sync.write_through', 'true');
+  await expect(acceptProposal({ ...proposalTarget(proposal), localDir: process.cwd() }, proposal.id))
+    .rejects.toMatchObject({ code: 'review_refused' });
+  expect(await proposalState(proposal.id)).toEqual({ status: 'evidence_pending', promoted_row_num: null });
+  expect(await engine.executeRaw('SELECT id FROM persistence_requests WHERE slug=$1', [proposal.page_slug])).toHaveLength(0);
+  expect(await engine.listTakes({ page_slug: proposal.page_slug })).toHaveLength(0);
+}));
+
 test('legacy take proposals retain the original local acceptance path', async () => isolated(async () => {
   await engine.setConfig('sync.write_through', 'false');
   await seedTarget();

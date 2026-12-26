@@ -275,8 +275,10 @@ async function acceptEntitylessProposal(target: ProposalActionTarget, proposal: 
   let authority: MaintenanceAuthority | null = null;
   try {
     if (proposal.status === 'evidence_pending') await assertEntitylessProposalCurrent(engine, asEntitylessRecord(proposal));
-    authority = await maintenancePreflight(engine, proposal.source_id, target.localDir ?? target.brainDir,
-      { allowUnmanagedDatabaseOnly: true });
+    // An explicit directory must be the source's registered checkout, as on the ordinary accept path.
+    const root = target.localDir ?? target.brainDir;
+    authority = await maintenancePreflight(engine, proposal.source_id, root,
+      { allowUnmanagedDatabaseOnly: true, requireOwner: root !== undefined });
     if (!authority) throw new OperationError('owner_unavailable', 'The source is not ready for proposal publication.', 'Check gbrain sources writer status for this source, then retry.');
   } catch (error) {
     if (proposal.status === 'evidence_accepting') await restoreEntitylessProposalIfSettled(engine, proposal.id, proposal.source_id);
