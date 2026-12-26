@@ -101,8 +101,9 @@ export async function maintenanceCallerPreflight(engine: BrainEngine, sourceId: 
 }
 
 export async function maintenancePreflight(engine: BrainEngine, sourceId: string, root?: string,
-  opts: { deadlineAtMs?: number | null; requireOwner?: boolean } = {}): Promise<MaintenanceAuthority | null> {
-  if (!await managedPersistenceEnabled(engine)) return null;
+  opts: { deadlineAtMs?: number | null; requireOwner?: boolean; allowUnmanagedDatabaseOnly?: boolean } = {}): Promise<MaintenanceAuthority | null> {
+  const managed = await managedPersistenceEnabled(engine);
+  if (!managed && !opts.allowUnmanagedDatabaseOnly) return null;
   assertPersistenceAccepting(engine);
   const job = currentSubmissionAuthority();
   const verified = currentVerifiedLocalWriter();

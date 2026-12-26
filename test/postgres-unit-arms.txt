@@ -496,6 +496,8 @@ test/entity-dedupe-decisions.test.ts
 test/entity-dedupe-person-confirm.test.ts
 test/entity-duplicates-finder.test.ts
 test/entity-markdown-file-names-13278.test.ts
+test/entityless-migration-compatibility.test.ts
+test/entityless-proposal-acceptance.test.ts
 test/eval-log-tables-parity.test.ts
 test/extract-all-stamp-intersection.serial.test.ts
 test/extract-atoms-concurrent-run-7923.test.ts

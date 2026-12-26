@@ -24,7 +24,7 @@ import { ensureOwnerOnlyMarkTriggersAtRun } from './access/owner-only-marks.ts';
 import { resumePageRevisionBackfill } from './page-state/revision-backfill-schema.ts';
 import { repairPagesUpsertArbiter } from './pages-upsert-arbiter.ts';
 import { repairLinkSourceCheck, LINK_SOURCE_GATE_MIGRATION_VERSION } from './link-source-check-repair.ts';
-import { rewindJttTakeProposalCollision } from './jtt-take-proposal-collision.ts';
+import { applyCollidedUpstreamMigrations } from './jtt-take-proposal-collision.ts';
 
 export type { Migration };
 
@@ -380,8 +380,8 @@ export async function runMigrations(engine: BrainEngine): Promise<{ applied: num
 }
 
 async function runMigrationsLocked(engine: BrainEngine): Promise<{ applied: number; current: number }> {
-  const rewound = await rewindJttTakeProposalCollision(engine);
-  const currentStr = rewound != null ? String(rewound) : await engine.getConfig('version');
+  await applyCollidedUpstreamMigrations(engine);
+  const currentStr = await engine.getConfig('version');
   const current = parseInt(currentStr || '1', 10);
   noteSchemaVersion(engine, current);
 

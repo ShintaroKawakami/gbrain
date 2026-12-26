@@ -4,6 +4,10 @@ import { createHash } from 'node:crypto';
 import type { BrainEngine, FactRow } from '../engine.ts';
 import { cosineSimilarity } from '../facts/classify.ts';
 import { sha256, stableJson } from '../persistence/digest.ts';
+import { factOriginAllowedOnTargetSql, readersSourcedFactSql } from '../access/member-facts.ts';
+import { projectionEligibleSql } from '../eligibility/sql.ts';
+import { withEngineScope } from '../engine-scope.ts';
+import { recordSchemaVersionIfKnown, schemaVersionSeen } from '../migrate-pending.ts';
 
 export const ENTITYLESS_PROPOSAL_PROMPT_VERSION = 'entityless-fact-review-v1';
 export const ENTITYLESS_PROPOSAL_MODEL_ID = 'deterministic:cosine-review-v1';
@@ -140,6 +144,20 @@ export async function produceEntitylessFactProposals(
   let inserted = 0;
   let clusters = 0;
 
+  // The fact's origin and reading scope are judged the way the consolidation
+  // phase judges them (consolidate.ts runScan): a fact whose holding or
+  // provenance page only some readers can read (a member page, a page that
+  // names readers, a folder rule) never becomes review evidence, and when the
+  // explicit target page exists every origin the fact records must read to
+  // that page's readers (factOriginAllowedOnTargetSql).
+  if (schemaVersionSeen(engine) === undefined) await recordSchemaVersionIfKnown(engine);
+  const targetOriginSql = target.page_id !== null
+    ? ` AND EXISTS (SELECT 1 FROM pages entityless_target
+        WHERE entityless_target.source_id = facts.source_id AND entityless_target.slug = $6
+          AND entityless_target.deleted_at IS NULL
+          AND ${factOriginAllowedOnTargetSql('facts', 'entityless_target', { requireTargetNonPrivate: false })})`
+    : '';
+
   let afterValidFrom: string | null = null;
   let afterId = 0;
   let scanned = 0;
@@ -147,7 +165,7 @@ export async function produceEntitylessFactProposals(
   // The keyset page size bounds each read. Cluster only after the full eligible
   // uncovered set is loaded so page boundaries cannot split a candidate group.
   for (;;) {
-    const rows: Array<RawEntitylessFact & { scan_cursor: string }> = await engine.executeRaw<RawEntitylessFact & { scan_cursor: string }>(`SELECT id,source_id,entity_slug,fact,kind,visibility,notability,context,
+    const scanPage = () => engine.executeRaw<RawEntitylessFact & { scan_cursor: string }>(`SELECT id,source_id,entity_slug,fact,kind,visibility,notability,context,
         valid_from,valid_from::text AS scan_cursor,valid_until,expired_at,superseded_by,consolidated_at,consolidated_into,source,source_session,confidence,
         embedding::text AS embedding,embedding_model,embedded_text_hash,embedded_at,created_at,source_markdown_slug,row_num,
         claim_metric,claim_value,claim_unit,claim_period,event_type,dimension,value,dim_status
@@ -157,8 +175,12 @@ export async function produceEntitylessFactProposals(
         AND (valid_until IS NULL OR valid_until>now()) AND visibility IN ('world','private')
         AND id <> ALL($2::integer[])
         AND ($3::timestamptz IS NULL OR (valid_from,id)>($3::timestamptz,$4::bigint))
+        AND ${projectionEligibleSql('facts', 'facts', undefined)}
+        AND NOT ${readersSourcedFactSql('facts')}${targetOriginSql}
       ORDER BY valid_from ASC,id ASC LIMIT $5`,
-    [sourceId, proposalState.coveredFactIds, afterValidFrom, afterId, ENTITYLESS_PROPOSAL_MAX_FACTS]);
+    [sourceId, proposalState.coveredFactIds, afterValidFrom, afterId, ENTITYLESS_PROPOSAL_MAX_FACTS,
+      ...(target.page_id !== null ? [targetSlug] : [])]);
+    const rows: Array<RawEntitylessFact & { scan_cursor: string }> = await withEngineScope(engine, scanPage);
     if (rows.length === 0) break;
     scanned += rows.length;
     const last: RawEntitylessFact & { scan_cursor: string } = rows[rows.length - 1]!;

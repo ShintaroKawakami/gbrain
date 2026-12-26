@@ -1,6 +1,6 @@
 {
   "golden": {
-    "count": 357,
+    "count": 358,
     "gaps": [
       17,
       18,
@@ -129,7 +129,7 @@
       "widenIdentityIndex": "86a6176bd7637d964dbc1d3cd3b1bdfa3ca0161e1ee248c37d7380a1471282e6",
       "withSchemaLockTimeout": "95605bd3004955e11e936c7a4aa6889319b401098abf9db18ef3e48da2c3fc59"
     },
-    "latest": 362,
+    "latest": 363,
     "records": [
       {
         "handler": {
@@ -6010,6 +6010,19 @@
         "transaction": "absent",
         "verify": "absent",
         "version": 362
+      },
+      {
+        "handler": "absent",
+        "idempotent": true,
+        "name": "take_proposal_evidence",
+        "sql": {
+          "length": 408,
+          "sha256": "0e8d65ab52a46414d41745356589a3146c9ae7a9a37e3e992d825d88a8f134f2"
+        },
+        "sqlFor": "absent",
+        "transaction": "absent",
+        "verify": "absent",
+        "version": 363
       }
     ],
     "versions": [
@@ -6369,7 +6382,8 @@
       359,
       360,
       361,
-      362
+      362,
+      363
     ]
   },
   "normalizer": "migrations-record-v1"

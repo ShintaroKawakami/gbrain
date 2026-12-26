@@ -302,6 +302,13 @@ async function resolveRememberCompanionBinding(
   return target.binding;
 }
 
+/** A null-like, blank or whitespace entity ref is no entity (NULL); any other resolved slug is stored trimmed. */
+function normalizedEntitySlug(slug: string | null | undefined): string | null {
+  if (slug == null) return null;
+  const trimmed = slug.trim();
+  return trimmed === '' || isNullLikeEntity(trimmed) ? null : trimmed;
+}
+
 export async function submitRememberMutation(ctx: OperationContext, params: Record<string, unknown>, wait?: WriteWait,
   opts: { visibilityDefaulted?: boolean } = {}): Promise<Record<string, unknown>> {
   const waitLeft = writeWaitLeft(wait);
@@ -344,7 +351,7 @@ export async function submitRememberMutation(ctx: OperationContext, params: Reco
     : { p, visibilityDefaulted: opts.visibilityDefaulted === true || p.share === true };
   let inference = entity === null && !memberPage ? await inferRememberTarget(ctx, sourceId, source, call) : null;
   let linked = inference && 'target' in inference ? inference : null;
-  let entitySlug = linked?.target.slug ?? resolved?.slug ?? null;
+  let entitySlug = normalizedEntitySlug(linked?.target.slug ?? resolved?.slug ?? null);
   const { assertFactNotWithdrawn, decideReplacement, replacementVisibility } = await import('../facts/single-prepare.ts');
   const excludePrivate = await resolveExcludePrivatePages(ctx.engine, ctx.remote);
   const claim = storedClaim(p);
@@ -362,7 +369,7 @@ export async function submitRememberMutation(ctx: OperationContext, params: Reco
     // D1: a default save the page or the brain's default keeps private goes to the owner's own member page, as a member's does.
     if (ownerShares && visibility === 'private') {
       memberPage = ownPage; call = { p: { ...p, visibility: 'private', infer_entity: false }, visibilityDefaulted: false };
-      inference = null; linked = null; entitySlug = resolved?.slug ?? null;
+      inference = null; linked = null; entitySlug = normalizedEntitySlug(resolved?.slug ?? null);
       plan = await planRememberTarget(ctx, sourceId, source, entitySlug, null, call, memberPage);
     }
     // D1: the owner's explicit visibility "world" onto a page whose facts are kept private is refused like share: true.

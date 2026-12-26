@@ -40,6 +40,7 @@ import { consolidationCloses, maintenancePreflight, submitMaintenanceConsolidati
 import { clearConsolidationTies, consolidationRestored, factPreimages, holdConsolidationTie, recordConsolidationGeneration } from '../../generations/adapters/fact-rows.ts';
 import { managedPersistenceEnabled } from '../../persistence/ownership.ts';
 import { DreamWriteDeferralPass } from '../dream-write-deferral.ts';
+import { produceEntitylessFactProposals } from '../entityless-proposals.ts';
 import { declareDerivation, derivedMaintenanceTransaction, derivedWriteTrust, isExternalTier, readTaintInputs } from '../../trust/taint.ts';
 import { DEFAULT_WRITE_GATE_CONFIG, type WriteGateConfig } from '../../write-gate.ts';
 import { loadImportSanityConfig } from '../../import-screen.ts';
@@ -244,6 +245,35 @@ export async function runPhaseConsolidate(
   const checkOrigin = !managed || dryRun;
   const redactDryRun = dryRun && !showPrivate;
   let gateConfig: WriteGateConfig | undefined;
+  let entitylessProposalsCreated = 0;
+  let entitylessReviewClusters = 0;
+  const entitylessSourceId = opts.sourceId?.trim();
+  const entitylessTargetSlug = opts.entitylessProposalTargetSlug?.trim();
+  if (opts.entitylessProposalTargetSlug !== undefined
+    && (!entitylessSourceId || entitylessSourceId === '__all__' || !entitylessTargetSlug || entitylessTargetSlug === '__all__')) {
+    return {
+      phase: 'consolidate', status: 'fail', duration_ms: 0,
+      summary: 'entityless review requires an explicit source and target',
+      details: { dryRun, facts_consolidated: 0, takes_written: 0, buckets_processed: 0, buckets_skipped: 0,
+        entityless_proposals_created: 0, entityless_review_clusters: 0 },
+      error: { class: 'EntitylessProposalScopeError', code: 'entityless_proposal_scope_required',
+        message: 'Entityless review requires an explicit sourceId and a nonblank target slug.' },
+    };
+  }
+  if (opts.entitylessProposalTargetSlug !== undefined) {
+    const [source] = await engine.executeRaw<{ archived: boolean }>(
+      'SELECT archived FROM sources WHERE id=$1', [entitylessSourceId]);
+    if (!source || source.archived) {
+      return {
+        phase: 'consolidate', status: 'fail', duration_ms: 0,
+        summary: 'entityless review requires an active explicit source',
+        details: { dryRun, facts_consolidated: 0, takes_written: 0, buckets_processed: 0, buckets_skipped: 0,
+          entityless_proposals_created: 0, entityless_review_clusters: 0 },
+        error: { class: 'EntitylessProposalScopeError', code: 'entityless_proposal_scope_required',
+          message: 'Entityless review requires an active explicit source.' },
+      };
+    }
+  }
   let buckets: Array<{ source_id: string; entity_slug: string; count: number }>;
   try {
     if (checkOrigin && schemaVersionSeen(engine) === undefined) await recordSchemaVersionIfKnown(engine);
@@ -253,7 +283,7 @@ export async function runPhaseConsolidate(
         : '';
       return engine.executeRaw<{ source_id: string; entity_slug: string; count: number }>(`
         SELECT source_id, entity_slug, COUNT(*)::int AS count FROM facts
-        WHERE consolidated_at IS NULL AND expired_at IS NULL AND (valid_until IS NULL OR valid_until > now()) AND entity_slug IS NOT NULL
+        WHERE consolidated_at IS NULL AND expired_at IS NULL AND (valid_until IS NULL OR valid_until > now()) AND entity_slug IS NOT NULL AND entity_slug <> ''
           AND EXISTS (SELECT 1 FROM pages bucket_page WHERE bucket_page.source_id = facts.source_id AND bucket_page.slug = facts.entity_slug AND bucket_page.deleted_at IS NULL ${bucketTargetGuard}${checkOrigin ? ` AND ${factOriginAllowedOnTargetSql('facts', 'bucket_page', { requireTargetNonPrivate: redactDryRun })}` : ''})
           AND (attributed_to IS NULL OR attributed_to = 'user') AND ($2::boolean=false OR visibility='world')
           AND ($1::text IS NULL OR source_id=$1) AND ($4::boolean=false OR NOT ${ownerOnlySourceSql('facts.source_id')})

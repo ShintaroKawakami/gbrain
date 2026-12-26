@@ -4,23 +4,28 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BrainEngine } from '../src/core/engine.ts';
+import type { Migration } from '../src/core/schema-migrations/types.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { LATEST_VERSION, MIGRATIONS, runMigrations } from '../src/core/migrate.ts';
-import { v351 } from '../src/core/schema-migrations/v351-take-proposal-evidence.ts';
+import { v351 as upstreamV351 } from '../src/core/schema-migrations/v351-conversation-publication-clock.ts';
 import {
-  JTT_PREVIOUS_STAMP, JTT_REWIND_MARKER, JTT_TAKE_PROPOSAL_EVIDENCE_VERSION, rewindJttTakeProposalCollision,
+  applyCollidedUpstreamMigrations, JTT_PREVIOUS_STAMP, JTT_TAKE_PROPOSAL_EVIDENCE_VERSION, JTT_UPSTREAM_APPLIED_MARKER,
 } from '../src/core/jtt-take-proposal-collision.ts';
+import { stableJson } from '../src/core/persistence/digest.ts';
 import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
 import { withEnv } from './helpers/with-env.ts';
 import { isolatedPersistencePostgres } from './helpers/persistence-postgres.ts';
 import { requirePostgresTestDatabase, testBackends } from './helpers/test-backends.ts';
 
 const JTT = JTT_TAKE_PROPOSAL_EVIDENCE_VERSION;
+const UPSTREAM_COLLIDED_VERSION = 351;
 
 for (const backend of testBackends()) describe(`entityless migration compatibility (${backend})`, () => {
   let engine: BrainEngine;
   let closePostgres: (() => Promise<void>) | undefined;
   const testHome = mkdtempSync(join(tmpdir(), `gbrain-entityless-migration-${backend}-`));
+  /** The final catalog shape of an uninterrupted 351 -> 363 run; every interrupted replay must match it exactly. */
+  let referenceShape = '';
 
   beforeAll(async () => {
     const databaseUrl = backend === 'postgres' ? requirePostgresTestDatabase() : undefined;
@@ -47,64 +52,153 @@ for (const backend of testBackends()) describe(`entityless migration compatibili
     rmSync(testHome, { recursive: true, force: true });
   });
 
-  test('JTT evidence migration is the newest and sits on top of upstream (v184 receipts kept)', async () => {
-    expect(JTT).toBe(351);
+  /** Reproduce a brain the previous JTT release (v0.60.843.0) stamped at 351: the upstream v351 table and marker are absent, the evidence column stays. */
+  async function stampJtt351(): Promise<void> {
+    await engine.executeRaw('DROP TABLE IF EXISTS conversation_publication_clock');
+    await engine.executeRaw('DELETE FROM config WHERE key=$1', [JTT_UPSTREAM_APPLIED_MARKER]);
+    await engine.setConfig('version', String(JTT_PREVIOUS_STAMP));
+  }
+
+  async function clockTableExists(): Promise<boolean> {
+    const [row] = await engine.executeRaw<{ ok: boolean }>(`SELECT EXISTS (
+      SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='conversation_publication_clock') AS ok`);
+    return row!.ok;
+  }
+
+  async function markerValue(): Promise<string | null> {
+    return engine.getConfig(JTT_UPSTREAM_APPLIED_MARKER);
+  }
+
+  async function seedLegacyEvidenceRow(): Promise<void> {
+    await engine.executeRaw(`INSERT INTO take_proposals
+      (source_id,page_slug,content_hash,prompt_version,proposal_run_id,status,claim_text,kind,holder,weight,domain,model_id,evidence)
+    VALUES ('default','notes/jtt351-fixture',md5('jtt351-evidence'),'legacy-fixture','legacy-run','evidence_pending',
+      'legacy claim','fact','self',0.7,'entityless-review','synthetic-test','{"version":1}'::jsonb)`);
+  }
+
+  /** The whole final catalog (columns, indexes, non-internal triggers, constraints, function names), as one comparable string. */
+  async function schemaShape(): Promise<string> {
+    const columns = await engine.executeRaw(`SELECT table_name,column_name,data_type,is_nullable,column_default
+      FROM information_schema.columns WHERE table_schema='public' ORDER BY table_name,column_name`);
+    const indexes = await engine.executeRaw(`SELECT indexname,indexdef FROM pg_indexes
+      WHERE schemaname='public' ORDER BY indexname`);
+    const triggers = await engine.executeRaw(`SELECT tgname,pg_get_triggerdef(oid) AS def FROM pg_trigger
+      WHERE NOT tgisinternal AND tgrelid IN (SELECT oid FROM pg_class WHERE relnamespace='public'::regnamespace)
+      ORDER BY tgname`);
+    const constraints = await engine.executeRaw(`SELECT conname,contype,pg_get_constraintdef(oid) AS def
+      FROM pg_constraint WHERE connamespace='public'::regnamespace ORDER BY conname`);
+    const functions = await engine.executeRaw(`SELECT proname FROM pg_proc
+      WHERE pronamespace='public'::regnamespace ORDER BY proname`);
+    return stableJson({ columns, indexes, triggers, constraints, functions });
+  }
+
+  test('JTT=363 is the newest migration and take_proposal_evidence exists exactly once', () => {
+    expect(JTT).toBe(363);
     expect(LATEST_VERSION).toBe(JTT);
     expect(MIGRATIONS.find(migration => migration.version === JTT)?.name).toBe('take_proposal_evidence');
     expect(MIGRATIONS.filter(migration => migration.name === 'take_proposal_evidence')).toHaveLength(1);
-    expect(MIGRATIONS.find(migration => migration.version === 250)?.name).toBe('persistence_request_id_index');
-    expect(MIGRATIONS.find(migration => migration.version === 184)?.name).toBe('decision_receipts');
+    expect(MIGRATIONS.find(migration => migration.version === UPSTREAM_COLLIDED_VERSION)?.name).toBe('conversation_publication_clock');
+    expect(MIGRATIONS.filter(migration => migration.version === UPSTREAM_COLLIDED_VERSION)).toHaveLength(1);
+  });
 
-    // Roll back only the entityless evidence surface; leave upstream decide tables intact.
-    await engine.executeRaw('ALTER TABLE take_proposals DROP COLUMN IF EXISTS evidence');
-    await engine.executeRaw('ALTER TABLE take_proposals DROP CONSTRAINT IF EXISTS take_proposals_status_check');
-    await engine.executeRaw(`ALTER TABLE take_proposals ADD CONSTRAINT take_proposals_status_check
-      CHECK (status IN ('pending','accepted','rejected','superseded'))`);
-    await engine.executeRaw(`INSERT INTO take_proposals
-      (source_id,page_slug,content_hash,prompt_version,proposal_run_id,status,claim_text,kind,holder,weight,model_id)
-      VALUES ('default','notes/legacy-migration-fixture',md5('legacy'),'legacy-fixture','legacy-run','pending',
-        'legacy claim','fact','self',0.7,'synthetic-test')`);
-    await engine.setConfig('version', '249');
+  test('a brain stamped 351 by the JTT release migrates to 363 with the collided upstream v351 applied and evidence intact', async () => {
+    await seedLegacyEvidenceRow();
+    await stampJtt351();
+    expect(await clockTableExists()).toBe(false);
+    expect(await markerValue()).toBeNull();
 
-    const pending = MIGRATIONS.filter(migration => migration.version > 249).length;
-    expect(await runMigrations(engine)).toEqual({ applied: pending, current: JTT });
+    const pending = MIGRATIONS.filter(migration => migration.version > JTT_PREVIOUS_STAMP).length;
+    const applied = await runMigrations(engine);
+    expect(applied).toEqual({ applied: pending, current: JTT });
+    expect(pending).toBe(12);
     expect(await engine.getConfig('version')).toBe(String(JTT));
+    expect(await clockTableExists()).toBe(true);
+    expect(await markerValue()).toBeTruthy();
 
     const [legacy] = await engine.executeRaw<{ status: string; evidence: unknown }>(`SELECT status,evidence FROM take_proposals
       WHERE prompt_version='legacy-fixture'`);
-    expect(legacy).toEqual({ status: 'pending', evidence: null });
-
-    await engine.executeRaw(`INSERT INTO take_proposals
-      (source_id,page_slug,content_hash,prompt_version,proposal_run_id,status,claim_text,kind,holder,weight,model_id,evidence)
-      VALUES ('default','notes/evidence-migration-fixture',md5('evidence'),'entityless-fact-review-v1','evidence-run',
-        'evidence_pending','synthetic proposal','fact','self',0.7,'deterministic:test','{"version":1}'::jsonb)`);
-    for (const status of ['evidence_pending', 'evidence_accepting', 'evidence_accepted', 'evidence_rejected']) {
-      await engine.executeRaw('UPDATE take_proposals SET status=$1 WHERE prompt_version=$2', [status, 'entityless-fact-review-v1']);
-    }
-    await engine.executeRaw("UPDATE take_proposals SET status='evidence_pending' WHERE prompt_version='entityless-fact-review-v1'");
+    expect(legacy).toEqual({ status: 'evidence_pending', evidence: { version: 1 } });
 
     expect(await runMigrations(engine)).toEqual({ applied: 0, current: JTT });
-    await engine.runMigration(JTT, v351.sql);
-    const [evidence] = await engine.executeRaw<{ status: string; evidence: unknown }>(`SELECT status,evidence FROM take_proposals
-      WHERE prompt_version='entityless-fact-review-v1'`);
-    expect(evidence?.status).toBe('evidence_pending');
-    expect(evidence?.evidence).toEqual({ version: 1 });
+    referenceShape = await schemaShape();
+    expect(referenceShape.length).toBeGreaterThan(0);
   });
 
-  test('a brain stamped by the previous JTT deploy rewinds once, guarded by a marker', async () => {
-    if (JTT_PREVIOUS_STAMP >= JTT) {
-      await engine.setConfig('version', String(JTT));
-      expect(await rewindJttTakeProposalCollision(engine)).toBeNull();
-      return;
-    }
-    await engine.setConfig('version', String(JTT_PREVIOUS_STAMP));
-    expect(await rewindJttTakeProposalCollision(engine)).toBe(JTT_PREVIOUS_STAMP - 1);
-    expect(await engine.getConfig('version')).toBe(String(JTT_PREVIOUS_STAMP - 1));
-    expect(await engine.getConfig(JTT_REWIND_MARKER)).toBeTruthy();
+  test('a crash before the collision transaction commits leaves no table, no marker and stamp 351; the next run completes identically', async () => {
+    await stampJtt351();
+    // The collided transaction is the first one runMigrations takes; failing its callback right
+    // after it resolves rolls the CREATE TABLE back with the marker write, as a crash before
+    // COMMIT would (transactional DDL).
+    const interrupted = Object.create(engine) as BrainEngine & { transaction: typeof engine.transaction };
+    const originalTransaction = engine.transaction;
+    let armed = true;
+    interrupted.transaction = function (this: BrainEngine, fn: (tx: BrainEngine) => Promise<unknown>, opts?: Parameters<typeof engine.transaction>[1]) {
+      if (!armed) return originalTransaction.call(this, fn as never, opts);
+      armed = false;
+      return originalTransaction.call(this, async tx => {
+        await fn(tx);
+        throw new Error('interrupted right before the collision transaction commits');
+      }, opts);
+    } as typeof engine.transaction;
+    await expect(runMigrations(interrupted)).rejects.toThrow('interrupted right before the collision transaction commits');
 
-    await engine.setConfig('version', String(JTT_PREVIOUS_STAMP));
-    expect(await rewindJttTakeProposalCollision(engine)).toBeNull();
-    await engine.setConfig('version', String(JTT));
+    expect(await clockTableExists()).toBe(false);
+    expect(await markerValue()).toBeNull();
+    expect(await engine.getConfig('version')).toBe(String(JTT_PREVIOUS_STAMP));
+
+    expect(await runMigrations(engine)).toEqual({ applied: 12, current: JTT });
+    expect(await engine.getConfig('version')).toBe(String(JTT));
+    expect(await clockTableExists()).toBe(true);
+    expect(await markerValue()).toBeTruthy();
+    expect(await schemaShape()).toBe(referenceShape);
+  });
+
+  test('stopping right after the marker commits finishes on the next run without re-flowing upstream v351', async () => {
+    await stampJtt351();
+    expect(await applyCollidedUpstreamMigrations(engine)).toBe(true);
+    expect(await clockTableExists()).toBe(true);
+    const marker = await markerValue();
+    expect(marker).toBeTruthy();
+    expect(await engine.getConfig('version')).toBe(String(JTT_PREVIOUS_STAMP));
+
+    expect(await runMigrations(engine)).toEqual({ applied: 12, current: JTT });
+    expect(await engine.getConfig('version')).toBe(String(JTT));
+    // The marker still guards the collided set, so upstream v351 does not flow a second time.
+    expect(await applyCollidedUpstreamMigrations(engine)).toBe(false);
+    expect(await markerValue()).toBe(marker);
+    expect(await schemaShape()).toBe(referenceShape);
+  });
+
+  test('every stamp 351..362 left by a crash after a committed body completes on the next run, identically', async () => {
+    for (let n = JTT_PREVIOUS_STAMP + 1; n <= JTT; n++) {
+      await engine.setConfig('version', String(n - 1));
+      expect(await runMigrations(engine)).toEqual({ applied: JTT - n + 1, current: JTT });
+      expect(await engine.getConfig('version')).toBe(String(JTT));
+      expect(await schemaShape()).toBe(referenceShape);
+    }
+  });
+
+  test('nothing flows once the brain is stamped 363', async () => {
+    expect(await engine.getConfig('version')).toBe(String(JTT));
     expect(await runMigrations(engine)).toEqual({ applied: 0, current: JTT });
+    expect(await applyCollidedUpstreamMigrations(engine)).toBe(false);
+    expect(await schemaShape()).toBe(referenceShape);
+  });
+
+  test('the collision path refuses upstream migrations it cannot write with the marker in one transaction', async () => {
+    await stampJtt351();
+    const collided: Migration = { ...upstreamV351 };
+    const withHandler: Migration = { ...upstreamV351, handler: async () => {} };
+    const nonTransactional: Migration = { ...upstreamV351, transaction: false };
+    const withSqlFor: Migration = { ...upstreamV351, sqlFor: { postgres: 'SELECT 1' } };
+    expect(collided.sql).toBeTruthy();
+    await expect(applyCollidedUpstreamMigrations(engine, [withHandler])).rejects.toThrow(
+      `[jtt] upstream v351 (conversation_publication_clock) cannot be applied in one transaction with its marker; port it by hand`);
+    await expect(applyCollidedUpstreamMigrations(engine, [nonTransactional])).rejects.toThrow('cannot be applied in one transaction');
+    await expect(applyCollidedUpstreamMigrations(engine, [withSqlFor])).rejects.toThrow('cannot be applied in one transaction');
+    // The refusals happen before any SQL, so nothing changed.
+    expect(await clockTableExists()).toBe(false);
+    expect(await markerValue()).toBeNull();
+    expect(await engine.getConfig('version')).toBe(String(JTT_PREVIOUS_STAMP));
   });
 });
