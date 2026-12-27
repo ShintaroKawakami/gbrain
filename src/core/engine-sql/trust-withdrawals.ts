@@ -67,9 +67,15 @@ export async function hasCoveringFactWithdrawal(exec: LegacyUnscopedRead, source
 }
 
 export async function isFactWithdrawn(exec: LegacyUnscopedRead, sourceId: string, visibility: string | null, claim: string, entitySlug: string | null, memberPage: string | null): Promise<boolean> {
+  // JTT hotfix 2993: match the DB insert trigger's unbacked name-tag reach so remember refuses fact_withdrawn instead of reporting inserted.
   const rows = await exec.executeRaw(`SELECT 1 FROM fact_withdrawals
     WHERE source_id=$1 AND ($2::text IS NULL OR visibility=$2) AND fact_hash IN (gbrain_fact_fingerprint($3),gbrain_fact_fingerprint_v1($3))
-      AND (subject = '*' OR subject = $4::text OR subject = $5::text)
+      AND (subject = '*' OR subject = $4::text OR subject = $5::text
+        OR (COALESCE(strpos($4::text, '/') = 0 AND NOT EXISTS (
+          SELECT 1 FROM pages unbacked_page
+          WHERE unbacked_page.source_id = $1 AND unbacked_page.slug = $4::text AND unbacked_page.deleted_at IS NULL
+        ), false) AND NOT COALESCE(starts_with($5::text, 'memory/members/'), false)
+          AND NOT (starts_with(subject, 'memory/members/') OR subject = 'memory/scope')))
     UNION ALL SELECT 1 FROM fact_purges WHERE source_id=$1 AND ($2::text IS NULL OR visibility=$2) AND fact_hash IN (gbrain_fact_fingerprint($3))
       AND (subject = '*' OR subject = $4::text) LIMIT 1`, [sourceId, visibility, claim, entitySlug, memberPage]);
   return rows.length > 0;

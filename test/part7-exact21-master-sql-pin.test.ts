@@ -132,7 +132,7 @@ test('expireFactsByWithdrawal retains its master statement, splices and bind vec
   expect(calls).toEqual([{ text: `UPDATE facts SET expired_at=now(),valid_until=LEAST(COALESCE(valid_until,now()),now()) FROM (SELECT $1::text AS subject) q
     WHERE facts.source_id=$2 AND facts.visibility=$3 AND gbrain_fact_fingerprint(facts.fact)=gbrain_fact_fingerprint($4)
       AND (q.subject='*' OR facts.entity_slug=q.subject OR (COALESCE(strpos(facts.entity_slug, '/') = 0 AND NOT EXISTS (SELECT 1 FROM pages unbacked_page
-    WHERE unbacked_page.source_id = facts.source_id AND unbacked_page.slug = facts.entity_slug AND unbacked_page.deleted_at IS NULL), false) AND NOT (starts_with(q.subject, 'memory/members/') OR q.subject = 'memory/scope')) OR ((starts_with(COALESCE(facts.source_markdown_slug, ''), 'memory/members/') OR COALESCE(facts.source_markdown_slug, '') = 'memory/scope') AND facts.source_markdown_slug=q.subject)) AND facts.expired_at IS NULL RETURNING facts.id`,
+    WHERE unbacked_page.source_id = facts.source_id AND unbacked_page.slug = facts.entity_slug AND unbacked_page.deleted_at IS NULL), false) AND NOT (starts_with(q.subject, 'memory/members/') OR q.subject = 'memory/scope') AND facts.entity_slug <> '' AND pg_catalog.regexp_replace(q.subject, '^.*/', '') = facts.entity_slug) OR ((starts_with(COALESCE(facts.source_markdown_slug, ''), 'memory/members/') OR COALESCE(facts.source_markdown_slug, '') = 'memory/scope') AND facts.source_markdown_slug=q.subject)) AND facts.expired_at IS NULL RETURNING facts.id`,
     params: ['people/alice', 'src', 'world', 'claim text'] }]);
 });
 
