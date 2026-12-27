@@ -1004,7 +1004,7 @@
             "category": "brain",
             "details": {
               "archived": 0,
-              "as_of": "<ts>+09",
+              "as_of": "<ts>+00",
               "failed": 0,
               "ocr_required": 0,
               "oldest_age_seconds": "<volatile>",
@@ -1598,7 +1598,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "1611 column(s) verified against live schema",
+            "message": "1612 column(s) verified against live schema",
             "name": "schema_columns",
             "priority": "hygiene",
             "status": "ok"
@@ -3195,7 +3195,7 @@
                   "harness": "hermes",
                   "newest_archived_day": null,
                   "newest_session_day": null,
-                  "readable": true,
+                  "readable": false,
                   "reader": "hermes-files"
                 },
                 {
@@ -3226,7 +3226,7 @@
               "stale_days": 2
             },
             "elapsed_ms": "<volatile>",
-            "message": "Conversation archive is on; no readable sessions for claude-code, codex, openclaw, grok, gemini-cli (gbrain transcripts archive status names each reader); not read by an archive run yet: hermes.",
+            "message": "Conversation archive is on; no readable sessions for claude-code, codex, openclaw, hermes, grok, gemini-cli (gbrain transcripts archive status names each reader).",
             "name": "transcript_archive_freshness",
             "priority": "hygiene",
             "readiness_state": "not_applicable",
@@ -7172,7 +7172,7 @@
             "category": "brain",
             "details": {
               "archived": 0,
-              "as_of": "<ts>+09",
+              "as_of": "<ts>+00",
               "failed": 0,
               "ocr_required": 0,
               "oldest_age_seconds": "<volatile>",
@@ -7766,7 +7766,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "1611 column(s) verified against live schema",
+            "message": "1612 column(s) verified against live schema",
             "name": "schema_columns",
             "priority": "hygiene",
             "status": "ok"
@@ -9363,7 +9363,7 @@
                   "harness": "hermes",
                   "newest_archived_day": null,
                   "newest_session_day": null,
-                  "readable": true,
+                  "readable": false,
                   "reader": "hermes-files"
                 },
                 {
@@ -9394,7 +9394,7 @@
               "stale_days": 2
             },
             "elapsed_ms": "<volatile>",
-            "message": "Conversation archive is on; no readable sessions for claude-code, codex, openclaw, grok, gemini-cli (gbrain transcripts archive status names each reader); not read by an archive run yet: hermes.",
+            "message": "Conversation archive is on; no readable sessions for claude-code, codex, openclaw, hermes, grok, gemini-cli (gbrain transcripts archive status names each reader).",
             "name": "transcript_archive_freshness",
             "priority": "hygiene",
             "readiness_state": "not_applicable",
