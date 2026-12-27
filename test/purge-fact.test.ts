@@ -274,6 +274,8 @@ describe('purge_fact', () => {
       const fUnbacked = await engine.insertFact({ fact: claim, source: 'fixture:slice2', entity_slug: 'slice2-unbacked-bare', visibility: 'world' }, { source_id: 'default' });
       const fSoftDel = await engine.insertFact({ fact: claim, source: 'fixture:slice2', entity_slug: 'slice2-soft-deleted', visibility: 'world' }, { source_id: 'default' });
       const fEmpty = await engine.insertFact({ fact: claim, source: 'fixture:slice2', entity_slug: '', visibility: 'world' }, { source_id: 'default' });
+      // JTT fork: a new blank subject is stored as NULL. Rows saved before that still hold '', and the purge still reaches them.
+      await engine.executeRaw(`UPDATE facts SET entity_slug='' WHERE id=$1`, [fEmpty.id]);
       const fExpired = await engine.insertFact({ fact: claim, source: 'fixture:slice2', entity_slug: 'people/slice2-alice-example', visibility: 'world', valid_until: new Date('2020-01-01T00:00:00.000Z') }, { source_id: 'default' });
       const fOtherPage = await engine.insertFact({ fact: claim, source: 'fixture:slice2', entity_slug: 'people/slice2-other-example', visibility: 'world' }, { source_id: 'default' });
       const fBackedBare = await engine.insertFact({ fact: claim, source: 'fixture:slice2', entity_slug: 'slice2-backed-bare', visibility: 'world' }, { source_id: 'default' });
