@@ -36,9 +36,10 @@ const git = (...args: string[]) => execFileSync('git', ['-C', ROOT, ...args], { 
 function ensureCommit(ref: string): string {
   const has = spawnSync('git', ['-C', ROOT, 'rev-parse', '--verify', '--quiet', ref + '^{commit}'], { encoding: 'utf8' });
   if (has.status === 0) return has.stdout.trim();
-  const fetch = RELEASE_TAG.test(ref) || ref === 'stable'
-    ? ['fetch', '--quiet', '--no-tags', 'origin', '+refs/tags/' + ref + ':refs/tags/' + ref]
-    : ['fetch', '--quiet', '--no-tags', 'origin', ref];
+  // Releases are listed from REPO, so their tags are read there too: a fork's origin does not carry them.
+  const fetch = RELEASE_TAG.test(ref)
+    ? ['fetch', '--quiet', '--no-tags', 'https://github.com/' + REPO + '.git', '+refs/tags/' + ref + ':refs/tags/' + ref]
+    : ['fetch', '--quiet', '--no-tags', 'origin', ref === 'stable' ? '+refs/tags/stable:refs/tags/stable' : ref];
   execFileSync('git', ['-C', ROOT, ...fetch], { stdio: ['ignore', 'pipe', 'pipe'] });
   return git('rev-parse', ref + '^{commit}');
 }

@@ -221,6 +221,23 @@ export async function createSource(engine: BrainEngine, backend: ParityBackend, 
 }
 
 /**
+ * Fixture: give a fact the `''` entity that rows from before the JTT blank-entity fix still hold. The SQL arms now store
+ * a blank entity as NULL, so harness-only SQL puts it back; the Rust store keeps what it was given.
+ */
+export async function stampBlankFactEntity(engine: BrainEngine, backend: ParityBackend, id: number): Promise<void> {
+  switch (backend) {
+    case 'rust':
+      return;
+    case 'pglite':
+    case 'postgres':
+      await engine.executeRaw(`UPDATE facts SET entity_slug = '' WHERE id = $1`, [id]);
+      return;
+    default:
+      return assertNever(backend);
+  }
+}
+
+/**
  * Fixture: set a page's `updated_at` to an exact microsecond time (`iso`), for cases that need two pages written in the
  * same millisecond. BrainEngine has no write that takes a page time, so the SQL arms set it with harness-only SQL. The
  * Rust store has no such write either: its arm keeps the microsecond time of each write, so a case writes the pages in

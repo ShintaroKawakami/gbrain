@@ -6,7 +6,7 @@
 import { expect } from 'bun:test';
 import type { RustEngine } from '../../src/core/rust-engine.ts';
 import { AUDIT_ROW_SOURCES } from '../../src/core/facts/audit-sources.ts';
-import { createSource, parityArms } from './harness.ts';
+import { createSource, parityArms, stampBlankFactEntity } from './harness.ts';
 import { testBackends } from '../helpers/test-backends.ts';
 const { parityTest } = parityArms(testBackends());
 async function refusal(run: () => Promise<unknown>): Promise<never> {
@@ -113,7 +113,8 @@ parityTest('planFactPurgeIds enforces multi-source, unbacked-entity, outcome-mar
   await add('unbacked-bare', { fact: claim, source: 'fixture:p', entity_slug: 'alice-example', visibility: 'world' });
   await add('backed-bare', { fact: claim, source: 'fixture:p', entity_slug: 'backed-bare', visibility: 'world' });
   await add('soft-deleted-bare', { fact: claim, source: 'fixture:p', entity_slug: 'soft-deleted-bare', visibility: 'world' });
-  await add('empty-entity', { fact: claim, source: 'fixture:p', entity_slug: '', visibility: 'world' });
+  const blank = await add('empty-entity', { fact: claim, source: 'fixture:p', entity_slug: '', visibility: 'world' });
+  await stampBlankFactEntity(engine, backend, blank);
   await add('null-entity', { fact: claim, source: 'fixture:p', entity_slug: null, visibility: 'world' });
   await add('alice-private', { fact: claim, source: 'fixture:p', entity_slug: 'people/alice-example', visibility: 'private' });
   await add('other-source-alice', { fact: claim, source: 'fixture:p', entity_slug: 'people/alice-example', visibility: 'world' }, other);
