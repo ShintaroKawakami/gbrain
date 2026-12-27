@@ -1,6 +1,7 @@
 /** Timeline members (BrainEngine addTimelineEntry, addTimelineEntriesBatch, getTimeline). */
 import type { TimelineBatchInput } from '../../engine.ts';
 import type { TimelineEntry, TimelineInput, TimelineOpts } from '../../types.ts';
+import { MEETING_SOURCE_PREFIX } from '../../search/meeting-timeline-access.ts';
 import { toTimelineEntry } from '../store-codec.ts';
 import type { StoreBrain } from '../store.ts';
 import { refuseMember, storeCall, takeOptions, throwIfAborted, type StoreMember } from './common.ts';
@@ -36,7 +37,7 @@ export const addTimelineEntriesBatch: StoreMember<[entries: TimelineBatchInput[]
  */
 async function timelineOptions(brain: StoreBrain, opts: TimelineOpts | undefined): Promise<Record<string, unknown>> {
   const scope = takeOptions('getTimeline', opts, ['limit', 'after', 'before', 'sourceId', 'sourceIds'],
-    ['excludePrivate', 'eligibility', 'requireSafeChunks', 'takesHoldersAllowList']);
+    ['excludePrivate', 'excludeDiary', 'eligibility', 'requireSafeChunks', 'takesHoldersAllowList']);
   const excludePrivate = await storePagePolicy(brain, 'getTimeline', opts?.excludePrivate, await callerTiers(brain, opts?.excludePrivate, CALLER_RECORD));
   const eligibility = opts?.eligibility;
   if (eligibility?.suppressFlagged) refuseMember('getTimeline', 'eligibility.suppressFlagged: the store holds no write-gate receipts of a seeded brain', 'suppress_flagged_unseeded');
@@ -58,6 +59,13 @@ async function timelineOptions(brain: StoreBrain, opts: TimelineOpts | undefined
 export const getTimeline: StoreMember<[slug: string, opts?: TimelineOpts], TimelineEntry[]> = async (brain, slug, opts) => {
   const scope = await timelineOptions(brain, opts);
   await refuseUnmodelledLineage(brain, 'getTimeline', scope.excludePrivate as StorePrivacyPolicy | undefined, { slug, rowLineage: true });
+  if (opts?.excludeDiary && slug.toLowerCase().startsWith('life/diary/')) return [];
   const rows: TimelineEntry[] = await storeCall({ member: 'getTimeline', slug }, () => brain.getTimeline(slug, scope));
+  if (opts?.excludeDiary && rows.some((r) => (r.source ?? '').toLowerCase().includes('life/diary/') || (r as { event_page_id?: number | null }).event_page_id != null)) {
+    refuseMember('getTimeline', 'excludeDiary with diary-referenced or event-linked timeline rows is unmodelled in store');
+  }
+  if (scope.excludePrivate && rows.some((r) => (r.source ?? '').startsWith(MEETING_SOURCE_PREFIX))) {
+    refuseMember('getTimeline', 'excludePrivate with timeline rows copied from a meeting is unmodelled in store');
+  }
   return rows.map((row) => toTimelineEntry(row));
 };

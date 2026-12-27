@@ -4,11 +4,17 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { normalizeStoredEntitySlug } from '../src/core/engine-sql/facts.ts';
 import { runPhaseConsolidate } from '../src/core/cycle/phases/consolidate.ts';
 import { writeSingleFact } from '../src/core/facts/write-single.ts';
+import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
+import { dispatchToolCall } from '../src/mcp/dispatch.ts';
+import { withEnv } from './helpers/with-env.ts';
 
 let engine: PGLiteEngine;
 
@@ -122,5 +128,29 @@ describe('blank entity_slug excluded from consolidate and pending count', () => 
     expect(r.details.takes_written).toBe(0);
     expect(r.details.buckets_processed).toBe(0);
     expect(await engine.countUnconsolidatedFacts('default')).toBe(0);
+  });
+});
+
+describe('remember stores the resolved entity, or NULL for a blank one', () => {
+  test('a renamed page keeps its facts under the new slug; blank refs are no entity', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'gbrain-blank-entity-'));
+    try {
+      await withEnv({ HOME: home, GBRAIN_HOME: home, DATABASE_URL: undefined, GBRAIN_DATABASE_URL: undefined }, async () => {
+        await engine.setConfig('sync.write_through', 'false');
+        await engine.putPage('people/old-name', { type: 'person', title: 'New Name', compiled_truth: 'Body.', frontmatter: {} }, { sourceId: 'default' });
+        await engine.updateSlug('people/old-name', 'people/new-name', { sourceId: 'default' });
+        for (const [fact, entity] of [['renamed claim', 'people/old-name'], ['empty claim', ''], ['space claim', '  ']] as const) {
+          const response = await dispatchToolCall(engine, 'remember', { fact, provenance: 'fixture', entity, infer_entity: false }, { remote: false, sourceId: 'default' });
+          expect([fact, response.isError ?? false, response.isError ? response.content[0]!.text : '']).toEqual([fact, false, '']);
+        }
+        await disposePersistenceConsumer(engine);
+      });
+      const rows = await engine.executeRaw<{ fact: string; entity_slug: string | null }>('SELECT fact, entity_slug FROM facts ORDER BY id');
+      expect(rows).toEqual([
+        { fact: 'renamed claim', entity_slug: 'people/new-name' },
+        { fact: 'empty claim', entity_slug: null },
+        { fact: 'space claim', entity_slug: null },
+      ]);
+    } finally { rmSync(home, { recursive: true, force: true }); }
   });
 });

@@ -1,6 +1,11 @@
 import type { GBrainConfig } from '../config.ts';
 import type { BrainEngine } from '../engine.ts';
 import type { EntitylessProposalEvidenceV1, FactEvidenceSnapshot } from '../cycle/entityless-proposals.ts';
+import { factOriginAllowedOnTargetSql, readersSourcedFactSql } from '../access/member-facts.ts';
+import { projectionEligibleSql } from '../eligibility/sql.ts';
+import { withoutCallerAccess } from '../search/private-visibility.ts';
+import { withEngineScope } from '../engine-scope.ts';
+import { recordSchemaVersionIfKnown, schemaVersionSeen } from '../migrate-pending.ts';
 import { OperationError } from '../ops/contract.ts';
 import { prepareTakesMutation } from './takes-prepare.ts';
 import { digest, stableJson } from './digest.ts';
@@ -106,7 +111,7 @@ export async function assertEntitylessProposalCurrent(
     throw new OperationError('revision_conflict', 'The explicit target page changed after review; create a fresh proposal.', 'Re-run gbrain dream --phase consolidate for this source to regenerate the review proposal, then review it again.');
   }
 
-  const current = await readEvidenceFacts(engine, evidence.source_id, evidence.facts.map(fact => fact.id), lock);
+  const current = await readEvidenceFacts(engine, evidence.source_id, evidence.facts.map(fact => fact.id), lock, evidence.target.slug);
   const expected = [...evidence.facts].sort((a, b) => a.id - b.id);
   if (current.length !== expected.length || stableJson(current) !== stableJson(expected)) {
     throw new OperationError('revision_conflict', 'The source facts changed after review; the proposal remains available for review.', 'Re-run gbrain dream --phase consolidate for this source to regenerate the review proposal, then review it again.');
@@ -174,7 +179,7 @@ export async function prepareEntitylessProposalAccept(
       // Page projection can reconcile facts on the target page. The review
       // source rows are immutable even if the explicit target overlaps their
       // provenance, so any such change aborts the whole publication.
-      const after = await readEvidenceFacts(tx, evidence.source_id, evidence.facts.map(fact => fact.id), true);
+      const after = await readEvidenceFacts(tx, evidence.source_id, evidence.facts.map(fact => fact.id), true, evidence.target.slug);
       if (stableJson(after) !== stableJson([...evidence.facts].sort((a, b) => a.id - b.id))) {
         throw new OperationError('revision_conflict', 'Source facts changed during publication; the take was not committed.', 'Re-run gbrain dream --phase consolidate for this source to regenerate the review proposal, then review it again.');
       }
@@ -188,16 +193,28 @@ export async function prepareEntitylessProposalAccept(
   };
 }
 
-async function readEvidenceFacts(engine: BrainEngine, sourceId: string, ids: number[], lock: boolean): Promise<CurrentFactEvidence[]> {
+async function readEvidenceFacts(engine: BrainEngine, sourceId: string, ids: number[], lock: boolean, targetSlug: string): Promise<CurrentFactEvidence[]> {
   if (ids.length === 0 || ids.length > 100) throw invalidEvidence();
-  const rows = await engine.executeRaw<RawFactSnapshot>(`SELECT f.id,f.source_id,f.entity_slug,f.source_markdown_slug,f.row_num,
+  // Same origin and reading-scope judgment as the producer (cycle/entityless-proposals.ts
+  // scan) and the consolidation phase: a fact a reader other than everyone can trace
+  // (a member page, a page that names readers, a folder rule), or whose origins do not
+  // read to the target page's readers, is not evidence a publication may act on.
+  if (schemaVersionSeen(engine) === undefined) await recordSchemaVersionIfKnown(engine);
+  const runQuery = () => engine.executeRaw<RawFactSnapshot>(`SELECT f.id,f.source_id,f.entity_slug,f.source_markdown_slug,f.row_num,
       f.fact,f.kind,f.visibility,f.notability,f.context,f.valid_from,f.valid_until,f.expired_at,f.superseded_by,
       f.consolidated_at,f.consolidated_into,f.source,f.source_session,f.confidence,f.claim_metric,f.claim_value,
       f.claim_unit,f.claim_period,f.event_type,f.dimension,f.value,f.dim_status,f.embedding_model,f.embedded_text_hash,
       EXISTS (SELECT 1 FROM fact_withdrawals w WHERE w.source_id=f.source_id AND w.visibility=f.visibility
         AND w.fact_hash IN (gbrain_fact_fingerprint(f.fact),gbrain_fact_fingerprint_v1(f.fact)) AND w.subject='*') AS withdrawn
-    FROM facts f WHERE f.source_id=$1 AND f.id=ANY($2::integer[]) ORDER BY f.id${lock ? ' FOR UPDATE' : ''}`,
-  [sourceId, ids]);
+    FROM facts f WHERE f.source_id=$1 AND f.id=ANY($2::integer[])
+      AND ${projectionEligibleSql('facts', 'f', undefined)}
+      AND NOT ${readersSourcedFactSql('f')}
+      AND EXISTS (SELECT 1 FROM pages evidence_target WHERE evidence_target.source_id=f.source_id AND evidence_target.slug=$3
+        AND evidence_target.deleted_at IS NULL
+        AND ${factOriginAllowedOnTargetSql('f', 'evidence_target', { requireTargetNonPrivate: false })})
+    ORDER BY f.id${lock ? ' FOR UPDATE' : ''}`,
+  [sourceId, ids, targetSlug]);
+  const rows = await withoutCallerAccess(() => withEngineScope(engine, runQuery));
   return rows.map(row => ({
     id: Number(row.id),
     source_id: row.source_id,

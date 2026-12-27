@@ -87,6 +87,17 @@ export interface ParityCaseOpts {
 
 export type ParityScenario<T> = (engine: BrainEngine, backend: ParityBackend, ctx: ParityContext) => Promise<T>;
 
+/**
+ * Stats cross-arm comparison: the old Rust engine has no archived_page_count
+ * (#14127 isn't fixed there), so only that field is left out on TS arms.
+ */
+export function comparableStats<T extends { archived_page_count: number }>(stats: T, backend: ParityBackend): Record<string, unknown> {
+  if (backend === 'rust') return stats as unknown as Record<string, unknown>;
+  expect(stats.archived_page_count).toBe(0);
+  const { archived_page_count: _archived, ...rest } = stats;
+  return rest as Record<string, unknown>;
+}
+
 function assertNever(value: never): never {
   throw new Error(`engine-parity: unhandled test backend ${String(value)}`);
 }
@@ -203,6 +214,23 @@ export async function createSource(engine: BrainEngine, backend: ParityBackend, 
         `INSERT INTO sources (id, name, config, local_path) VALUES ($1, $1, $2::text::jsonb, $3) ON CONFLICT (id) DO NOTHING`,
         [id, JSON.stringify(config), localPath ?? null],
       );
+      return;
+    default:
+      return assertNever(backend);
+  }
+}
+
+/**
+ * Fixture: give a fact the `''` entity that rows from before the JTT blank-entity fix still hold. The SQL arms now store
+ * a blank entity as NULL, so harness-only SQL puts it back; the Rust store keeps what it was given.
+ */
+export async function stampBlankFactEntity(engine: BrainEngine, backend: ParityBackend, id: number): Promise<void> {
+  switch (backend) {
+    case 'rust':
+      return;
+    case 'pglite':
+    case 'postgres':
+      await engine.executeRaw(`UPDATE facts SET entity_slug = '' WHERE id = $1`, [id]);
       return;
     default:
       return assertNever(backend);

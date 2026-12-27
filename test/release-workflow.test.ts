@@ -46,7 +46,7 @@ describe('release.yml ↔ binary-self-update asset contract', () => {
     expect(compiler).toBe('1.4.4');
     const native = readFileSync(join(ROOT, '.github/workflows/native-locks.yml'), 'utf8');
     const matrices = [...native.matchAll(/bun:\s*\[([^\]]+)\]/g)];
-    expect(matrices).toHaveLength(4);
+    expect(matrices).toHaveLength(2);
     for (const matrix of matrices) {
       expect(matrix[1]).toContain(`'${compiler}'`);
     }
@@ -153,8 +153,6 @@ describe('release.yml ↔ binary-self-update asset contract', () => {
     // bytes. Deleting this step would silently re-trust the committed bundle.
     expect(WORKFLOW).toContain('bun run build:admin');
     expect(WORKFLOW).toMatch(/cd admin && bun install --frozen-lockfile/);
-    // Cache key covers the admin lockfile so the fresh build is reproducible.
-    expect(WORKFLOW).toContain("hashFiles('bun.lock', 'admin/bun.lock')");
     // Ordering: the admin build must run BEFORE the compile that embeds it.
     const adminIdx = WORKFLOW.indexOf('bun run build:admin');
     const compileIdx = WORKFLOW.indexOf('bun build --compile');
@@ -170,8 +168,8 @@ describe('release.yml ↔ binary-self-update asset contract', () => {
     expect(WORKFLOW).not.toMatch(/git push[^\n]*TEMPLATE_REPO_PAT/);
     // Credential travels out-of-band via a one-shot askpass reading env.
     expect(WORKFLOW).toContain('GIT_ASKPASS="$ASKPASS" GIT_TERMINAL_PROMPT=0');
-    // Force-push semantics preserved (history-less template publish).
-    expect(WORKFLOW).toMatch(/git push --force "https:\/\/github\.com\/\$\{TEMPLATE_REPO\}\.git" HEAD:main/);
+    // Conditional lease push semantics preserved (history-less template publish, no unconditional --force).
+    expect(WORKFLOW).toMatch(/git push --force-with-lease="\$LEASE_ARG" "https:\/\/github\.com\/\$\{TEMPLATE_REPO\}\.git" HEAD:main/);
   });
 });
 
@@ -1152,5 +1150,18 @@ describe('production soak cadence and sizing (GST-5050 / R148)', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('what a release runs never comes from the shared Actions cache', () => {
+  // Any master run can write that cache, on any runner, and a restore trusts what it finds.
+  test.each(['release.yml', 'promote-stable.yml', 'stable-daily.yml'])('%s downloads Bun and its packages fresh', (file) => {
+    type Step = { uses?: string; with?: Record<string, unknown> };
+    const wf = load(readFileSync(join(ROOT, '.github/workflows', file), 'utf8')) as { jobs: Record<string, { steps?: Step[] }> };
+    const steps = Object.values(wf.jobs).flatMap((j) => j.steps ?? []);
+    const setups = steps.filter((s) => s.uses?.startsWith('oven-sh/setup-bun@'));
+    expect(setups.length).toBeGreaterThan(0);
+    expect(setups.filter((s) => s.with?.['no-cache'] !== true)).toEqual([]);
+    expect(steps.filter((s) => s.uses?.includes('cache') || s.with?.cache !== undefined)).toEqual([]);
   });
 });

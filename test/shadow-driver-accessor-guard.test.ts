@@ -35,6 +35,11 @@ const REVIEWED: Record<string, { sites: number; reason: string }> = {
       + 'on the pool object. It sends no statement. Inside a shadowed transaction it reads the shadow\'s view of the handle, '
       + 'which passes options through and is the same object for every read in that transaction.',
   },
+  'src/core/jtt-take-proposal-collision.ts\tapplyCollidedUpstreamMigrations': {
+    sites: 1,
+    reason: 'JTT fork. `m.sql` is the SQL text of a schema Migration, not a driver handle. It is passed to tx.runMigration, a '
+      + 'BrainEngine method, so the statement goes through the wrapper like every other migration.',
+  },
 };
 
 function keyOf(site: AccessorSite): string {

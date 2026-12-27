@@ -1336,6 +1336,8 @@ describe('PR #356 — 57014 catch path emits actionable 4-part diagnostic', () =
     const engine = {
       kind: 'postgres' as const,
       async getConfig(_k: string) { return '15'; },
+      // JTT fork: runMigrations first reads the stored stamp to see whether it is the collided one (351). 15 is not.
+      async readStoredConfigValue(_k: string) { return '15'; },
       async setConfig() {},
       async executeRaw() { return []; },
       async transaction<T>(fn: (e: BrainEngine) => Promise<T>): Promise<T> { return fn(engine as unknown as BrainEngine); },

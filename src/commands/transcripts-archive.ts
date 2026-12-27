@@ -14,10 +14,11 @@
 import type { BrainEngine } from '../core/engine.ts';
 import type { CliDispatchContext } from '../cli/command-table.ts';
 import { setCliExitVerdict } from '../core/cli-force-exit.ts';
+import { unreadMessage } from '../core/transcripts/archive-unread.ts';
 
 const HELP = `Usage:
-  gbrain transcripts archive run [--dry-run] [--embed] [--quiet-minutes N] [--source S] [--json]
-  gbrain transcripts archive backfill --from YYYY-MM-DD [--to YYYY-MM-DD] [--dry-run] [--source S] [--json]
+  gbrain transcripts archive run [--dry-run] [--embed] [--include-guardian] [--quiet-minutes N] [--max-bytes N] [--source S] [--json]
+  gbrain transcripts archive backfill --from YYYY-MM-DD [--to YYYY-MM-DD] [--dry-run] [--include-guardian] [--max-bytes N] [--source S] [--json]
   gbrain transcripts archive status [--source S] [--json]
   gbrain transcripts archive adopt-legacy --dir <folder> [--dry-run | --apply] [--source S] [--json]
   gbrain transcripts archive on | off [--json]
@@ -27,6 +28,7 @@ Writes one redacted page per conversation per local day (conversations/<harness>
 (conversations/days/<day>) into the archive source (default "conversations"). On by default on a personal brain,
 where the maintenance pass runs it; "gbrain transcripts archive off" stops it, and a shared brain turns it on with
 "gbrain transcripts archive on". Backfilled pages are keyword-only until "gbrain embed --held" approves their cost.
+Pass --max-bytes N (e.g. 1gb, 2gb, up to 16gb) or set transcripts.archive.max_bytes to raise the Hermes SQLite store cap (Claude Code and Codex sessions have no size limit; other JSONL transcripts stay capped at 50 MiB).
 Guide: docs/guides/conversation-archive.md`;
 
 function flag(args: string[], name: string): string | undefined {
@@ -73,6 +75,8 @@ export async function runTranscriptsArchive(engine: BrainEngine, args: string[],
       for (const h of status.harnesses) {
         const read = h.read_at ? h.conversations + ' conversation(s) read by the last ' + (h.read_mode ?? 'run') + ' (' + h.read_at + '), newest session day ' + (h.newest_session_day ?? '-') : 'not read by an archive run yet';
         console.log('  ' + h.reader.padEnd(18) + ' ' + (h.info ?? read + ', newest archived day ' + (h.newest_archived_day ?? '-')));
+        const unread = unreadMessage(h.harness, h.unread);
+        if (unread) console.log('    ' + unread);
       }
       console.log('  archived days: ' + status.archived_days + (status.archived_entries !== status.archived_days ? ' (' + status.archived_entries + ' entries)' : '') + (status.legacy_days ? ', covered by a legacy archive: ' + status.legacy_days : ''));
       for (const h of status.held) console.log('  held: ' + h.harness + ' ' + h.day + ' (' + h.code + ')');
@@ -125,11 +129,26 @@ export async function runTranscriptsArchive(engine: BrainEngine, args: string[],
     }
     quietMinutes = parsed;
   }
+  const hasMaxBytesFlag = rest.includes('--max-bytes');
+  let maxBytes: number | undefined;
+  if (hasMaxBytesFlag) {
+    const { parseTranscriptMaxBytes } = await import('../core/transcripts/byte-cap.ts');
+    const parsed = parseTranscriptMaxBytes(flag(rest, '--max-bytes'), '--max-bytes');
+    if (!parsed.ok) {
+      const { exitCliError, usageError } = await import('../cli/cli-error.ts');
+      exitCliError(usageError(parsed.error, 'Pass a valid size such as --max-bytes 1gb or --max-bytes 2gb (up to 16gb).'), 'transcripts', { json });
+      return;
+    }
+    maxBytes = parsed.bytes;
+  }
   const makeContext = dispatch.makeContext;
+  const includeGuardian = rest.includes('--include-guardian');
   const result = await archive.runTranscriptArchive(engine, {
     mode: sub, dryRun, sourceId,
     ...(embed ? { embed: true } : {}),
+    ...(includeGuardian ? { includeGuardian: true } : {}),
     ...(quietMinutes !== undefined ? { quietMinutes } : {}),
+    ...(maxBytes !== undefined ? { maxBytes } : {}),
     ...(makeContext ? { makeContext: (source: string) => makeContext(engine, { source }) } : {}),
     ...(sub === 'backfill' ? { from: flag(rest, '--from'), to: flag(rest, '--to') } : {}),
   });
@@ -143,6 +162,7 @@ export async function runTranscriptsArchive(engine: BrainEngine, args: string[],
     if (redacted.length) console.log('  redacted values on ' + redacted.length + ' page(s): ' + redacted.map(d => d.slug + ' (' + d.redactions + ')').join(', '));
     for (const d of result.days.filter(d => d.status === 'held')) console.log('  held: ' + d.harness + ' ' + d.day + ' (' + d.code + ')');
     for (const line of result.info) console.log('  ' + line);
+    for (const [harness, unread] of Object.entries(result.unread ?? {})) console.log('  ' + unreadMessage(harness, unread));
     for (const e of result.errors) console.log('  error: ' + (e.reader ?? e.harness + (e.day ? ' ' + e.day : '')) + ' ' + e.code + ': ' + e.message);
     if (result.embedded) {
       const suffix = result.embedded.aborted

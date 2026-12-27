@@ -2,6 +2,8 @@
 
 Deep architecture, Postgres RLS recipes, embedded-host API, pool diagnostics, and experimental Rust engine details split out of the [Pluggable Engine Architecture](../ENGINES.md) user guide.
 
+> **Transitional v1 internals vs. GBrain v2 direction:** Everything below documents GBrain v1's active PGLite, PostgreSQL, and legacy experimental `rust/` addon internals (zero live behavior change today, `0` components authorized for deletion). **GBrain v2** targets **one native Rust engine everywhere** (`local`, `server`, and `hosted`), retiring both PostgreSQL and PGLite once all seven independent evidence bars are satisfied; permanent three-engine parity is not the destination. See the [Rust Engine Roadmap](../architecture/rust-roadmap.md) for the reconciled retirement inventory and complexity-deletion review gate.
+
 ## Storage domains and engine-sql
 
 Both engines speak the same SQL dialect, so a storage domain's SQL is written
@@ -208,6 +210,28 @@ CREATE POLICY needs_rederive_scope_filter ON needs_rederive
   USING (current_setting('app.scopes', true) = '*'
          OR source_id IS NULL
          OR source_id = ANY(string_to_array(current_setting('app.scopes', true), ',')));
+-- Fact reads check fact_withdrawals, derivation_inputs, slug_aliases, and
+-- slug_rename_history to keep withdrawn facts and facts sourced from
+-- restricted or suppressed pages hidden.
+CREATE POLICY fact_withdrawals_scope_filter ON fact_withdrawals
+  USING (current_setting('app.scopes', true) = '*'
+         OR source_id = ANY(string_to_array(current_setting('app.scopes', true), ',')));
+CREATE POLICY derivation_inputs_scope_filter ON derivation_inputs
+  USING (current_setting('app.scopes', true) = '*'
+         OR source_id IS NULL
+         OR source_id = ANY(string_to_array(current_setting('app.scopes', true), ',')));
+CREATE POLICY slug_aliases_scope_filter ON slug_aliases
+  USING (current_setting('app.scopes', true) = '*'
+         OR source_id = ANY(string_to_array(current_setting('app.scopes', true), ',')));
+CREATE POLICY slug_rename_history_scope_filter ON slug_rename_history
+  USING (current_setting('app.scopes', true) = '*'
+         OR source_id = ANY(string_to_array(current_setting('app.scopes', true), ',')));
+-- Fact reads also evaluate folder/lineage access rules and pending coverage;
+-- keep USING (true) so a scoped role never hides rules and reveals covered pages.
+CREATE POLICY access_policy_state_scope_filter ON access_policy_state FOR SELECT USING (true);
+CREATE POLICY access_policy_state_stamp_lock_scope ON access_policy_state FOR UPDATE USING (true) WITH CHECK (false);
+CREATE POLICY access_rules_scope_filter ON access_rules FOR SELECT USING (true);
+CREATE POLICY access_pending_coverage_scope_filter ON access_pending_coverage FOR SELECT USING (true);
 -- No source_id of their own: visible exactly when their staging or page is
 -- (the pages policy filters the subquery). content_chunks holds every page's
 -- chunk text, segmented or not.
@@ -223,6 +247,9 @@ CREATE POLICY page_segment_derivations_scope_filter ON page_segment_derivations
 CREATE POLICY content_chunks_scope_filter ON content_chunks
   USING (current_setting('app.scopes', true) = '*'
          OR EXISTS (SELECT 1 FROM pages p WHERE p.id = page_id));
+CREATE POLICY chunk_fts_scope_filter ON chunk_fts
+  USING (current_setting('app.scopes', true) = '*'
+         OR source_id = ANY(string_to_array(current_setting('app.scopes', true), ',')));
 -- A write role books segmented derivation spend and records derivation purges
 -- here; without a policy those writes are refused.
 CREATE POLICY page_derivation_spend_scope_filter ON page_derivation_spend
@@ -237,8 +264,10 @@ CREATE POLICY page_segment_derivation_purge_pages_scope_filter ON page_segment_d
 
 -- A read role that searches and reads pages. The other tables it reads
 -- (config, timeline_entries, facts, ...) need policies of their own.
-GRANT SELECT ON pages, content_chunks, page_body_manifest, page_segment_texts,
-  page_view_digests, sources, needs_rederive TO <reader-role>;
+GRANT SELECT ON pages, content_chunks, chunk_fts, page_body_manifest, page_segment_texts,
+  page_view_digests, sources, needs_rederive, fact_withdrawals, derivation_inputs,
+  slug_aliases, slug_rename_history, access_policy_state, access_rules,
+  access_pending_coverage TO <reader-role>;
 
 -- If the runtime role OWNS these tables, as for pages:
 ALTER TABLE page_segment_texts FORCE ROW LEVEL SECURITY;
@@ -252,7 +281,12 @@ ALTER TABLE page_derivation_spend FORCE ROW LEVEL SECURITY;
 ALTER TABLE page_segment_derivation_purges FORCE ROW LEVEL SECURITY;
 ALTER TABLE page_segment_derivation_purge_pages FORCE ROW LEVEL SECURITY;
 ALTER TABLE content_chunks FORCE ROW LEVEL SECURITY;
+ALTER TABLE chunk_fts FORCE ROW LEVEL SECURITY;
 ALTER TABLE needs_rederive FORCE ROW LEVEL SECURITY;
+ALTER TABLE fact_withdrawals FORCE ROW LEVEL SECURITY;
+ALTER TABLE derivation_inputs FORCE ROW LEVEL SECURITY;
+ALTER TABLE slug_aliases FORCE ROW LEVEL SECURITY;
+ALTER TABLE slug_rename_history FORCE ROW LEVEL SECURITY;
 ```
 <!-- gbrain:segmented-rls-recipe:end -->
 
@@ -337,7 +371,7 @@ reads it closed, never open and never an error: every row with a recorded deriva
 every synthesized concept or question, every row in an owner-only source and every page or
 fact whose source row the login cannot read counts as owner-only for it. So the scoped writer above, whose `pages` and `sources` policies read
 `app.scopes`, sees every derived row as owner-only. A login that cannot read `derivation_inputs`
-in full (the reader role above has no grant on it) sees every row as owner-only, also after the
+in full (the reader role above has only a source-scoped `derivation_inputs_scope_filter` policy, not a full `USING (true)` policy) sees every row as owner-only, also after the
 last owner-only source is removed.
 
 **Who must act.** Nobody has to: such a login reads closed, so owner-only data stays hidden
@@ -519,6 +553,15 @@ CREATE POLICY page_projection_jobs_writer ON page_projection_jobs FOR ALL TO <wr
   USING (true) WITH CHECK (true);
 CREATE POLICY trust_policy_state_writer ON trust_policy_state FOR ALL TO <writer-role>
   USING (true) WITH CHECK (true);
+-- Skinny Postgres keyword FTS projection (v354); kept in sync by triggers on content_chunks and pages.
+CREATE POLICY content_chunks_writer_scope ON content_chunks FOR ALL TO <writer-role>
+  USING (EXISTS (SELECT 1 FROM pages p WHERE p.id = page_id))
+  WITH CHECK (EXISTS (SELECT 1 FROM pages p WHERE p.id = page_id));
+CREATE POLICY chunk_fts_writer_scope ON chunk_fts FOR ALL TO <writer-role>
+  USING (current_setting('app.scopes', true) = '*'
+         OR source_id = ANY(string_to_array(current_setting('app.scopes', true), ',')))
+  WITH CHECK (current_setting('app.scopes', true) = '*'
+         OR source_id = ANY(string_to_array(current_setting('app.scopes', true), ',')));
 -- Which sources are guest sources and who writes them: every row, read only.
 CREATE POLICY guest_sources_writer ON guest_sources FOR SELECT TO <writer-role>
   USING (true);
@@ -534,7 +577,7 @@ under a pending prefix, so nothing is shown. The owner (without `FORCE ROW LEVEL
 bypasses RLS are not affected, and `gbrain access` rule commands refuse such a role with `permission_denied`. A scoped
 role that writes or serves pages needs these policies; they let it read the rules and lock a source's policy row while
 stamping, but not change either. Row-level security does not cover TRUNCATE or triggers, so the recipe also revokes
-those. A policy that filters these rows hides rules from the role and so reveals the pages under them: keep `USING (true)`. The folder-rule lineage test also reads `slug_rename_history` (every slug a renamed page has had), which renames write; a role that cannot read it reads every page as covered, so a scoped role needs a `USING (true)` policy there like the other tables it writes. The recipe for the three access tables:
+those. A policy that filters these rows hides rules from the role and so reveals the pages under them: keep `USING (true)`. The folder-rule lineage test also reads `slug_rename_history` (every slug a renamed page has had), which renames write; a role that cannot read it reads every page as covered, so a scoped reader needs at least the source-scoped `SELECT` policy from `Segmented page tables` above and a scoped writer needs a `USING (true)` policy there like the other tables it writes. The recipe for the three access tables:
 
 <!-- gbrain:access-rls-recipe:begin (applied verbatim by test/access-folder-scoped-role.test.ts) -->
 ```sql
@@ -546,6 +589,14 @@ CREATE POLICY access_pending_coverage_reader ON access_pending_coverage FOR SELE
 REVOKE TRUNCATE, TRIGGER, REFERENCES ON access_policy_state, access_rules, access_pending_coverage FROM <writer-role>;
 ```
 <!-- gbrain:access-rls-recipe:end -->
+
+A row of `access_pending_coverage` can also say that a source is closed after a
+restore (`detail.purge_replay`). Migration v361 adds a trigger that keeps that part
+through any delete, insert or update of the row, such as the folder-rule statements
+of an older version, which then succeed with a warning. Only `gbrain beliefs open`
+sets `gbrain.open_closed_source` in its transaction and takes it away. A role that
+cannot read the row finds the closed sources in `config`, under
+`purge_replay.closed.<source>`.
 
 **In engine-sql.** A read in a migrated domain takes a `ScopedRead` when it
 runs through this helper and a `LegacyUnscopedRead` when it runs on the pool
@@ -633,6 +684,8 @@ process's persistence home.
 - `examples/embedded-two-brains.ts` is a two-brain host on package exports only: `bun examples/embedded-two-brains.ts`.
 
 ## Canonical schema sources
+
+> **Transitional v1 schema chain:** This SQL DDL pipeline (`src/schema.sql` plus sequential migrations and runner/registry modules) remains active for GBrain v1 PGLite and PostgreSQL deployments today (`0` components authorized for deletion). Under GBrain v2, the SQL migration chain is scheduled for retirement once both SQL engines exit and strictly disposable, rebuildable Rust indexes are independently verified ([reconciled retirement inventory](../architecture/rust-roadmap.md#reconciled-transitional-retirement-inventory)).
 
 Schema DDL text has one hand-edited copy. `bun run build:schema`
 (`scripts/build-schema.ts`) generates everything else in a fixed order:
@@ -926,6 +979,10 @@ registry (#6543):
   unauthenticated.
 - `deep_health_probe_failed` with `reason` `pending`, `timeout` or `error`: the
   pooled `SELECT 1` did not answer. Retry; if it persists, `gbrain doctor --json`.
+- `direct_database_mismatch`: `GBRAIN_DIRECT_DATABASE_URL` reaches a different
+  Postgres database than `database_url` (#13130). The body names no host or
+  database. Update or remove the variable and restart serve
+  ([moving between Postgres servers](../guides/move-to-postgres.md#moving-between-postgres-servers)).
 
 Both 200 and 503 bodies carry `transport`, read once at startup through the
 read pool and logged as a `[gbrain serve] transport` line:
@@ -1110,6 +1167,8 @@ The real backstop is `test/e2e/op-checkpoint-jsonb-parity.test.ts` +
 and assert `jsonb_typeof` — the assertion PGLite cannot make.
 
 ## The Rust engine shell
+
+> **Legacy Node-API addon vs. GBrain v2 native Rust engine:** This section documents the legacy experimental `rust/` Node-API addon shell (off by default, used for v1 parity and shadow-mode comparisons). GBrain v2's active native Rust foundation lives in [`rust-next/`](../../rust-next/README.md) and targets one native Rust engine everywhere (`local`, `server`, and `hosted`) with single transactional authority, retiring both PostgreSQL and PGLite after independent proof ([Rust Engine Roadmap](../architecture/rust-roadmap.md)).
 
 The opt-in Rust engine (`docs/designs/RUST_ENGINE.md`) is under construction. PGLite and Postgres behave exactly
 as before, and an install needs no Rust toolchain and no addon. `openRustEngine({ addon, databasePath })`
@@ -2059,7 +2118,98 @@ steps (`stop --delete`, `seed`, `start --plan`, `start --yes --expect`), and it 
 
 [Shadow capture](../guides/shadow-capture.md) records engine calls for a later replay.
 
+## The rust-next engine: a query preview
+
+`"engine": "rust-next"` in `~/.gbrain/config.json` answers `gbrain query` and `gbrain serve` from GBrain v2's native Rust engine
+(`rust-next/stage1-integrated/`). It is a hand edit, and nothing else about GBrain changes: PostgreSQL and PGLite stay the engines, and every
+other command refuses a `rust-next` brain with `engine_capability_missing`.
+
+> **Not fully separate.** Pages a caller can't read are never shown or counted, but how long a search takes can depend on them. Keep what other people
+> must not even suspect in a brain of its own.
+
+Build the program from a checkout of this repository, then name it in the config:
+
+```bash
+cargo build --release --locked --manifest-path rust-next/stage1-integrated/Cargo.toml -p gbrain-query --bin gbrain-engine
+```
+
+```json
+{
+  "engine": "rust-next",
+  "database_path": "/abs/brain",
+  "rust_next_bin": "/abs/gbrain-engine",
+  "embedding_model": "llama-server:bge-large-en-v1.5",
+  "embedding_dimensions": 1024
+}
+```
+
+- **The program.** `gbrain-engine` (crate `gbrain-query`) has the brain open and answers on `<database_path>/engine.sock`, which only the owner of
+  the folder can open. GBrain starts it when a question needs it, and it stops after a minute without use. `gbrain-engine create`, `load`, `serve`
+  and `stop` do the same by hand. `load` also works while the brain is being served.
+- **Purging.** A `purge` line in a file for `load` erases the page of that name, or if there is none, the deleted ones that had it (`were_deleted` says how many), without asking
+  again. Pages the brain had made from its words are deleted for good with it, and are in no answer and no index from then on. `load` names them
+  (`deleted_for_good`), because their own text stays in `records.redb` until they are purged by name too. Facts, takes, links and timeline entries taken from the purged page go from every other page
+  as well, and `load` doesn't list those. At the end it says whether every file is
+  clean (`purges.finished`). A purge that finds nothing
+  fails and says that nothing was erased. That goes for `PurgeFact` too, which needs exactly the words the fact was saved with.
+- **Rows inside a page.** The engine shows a page's text as it was saved, to everyone who may read the page. It doesn't look for private fact rows or
+  takes in it: GBrain takes those out before it cuts a page into passages.
+- **What the indexes still lack.** A save is in the indexes before it returns. `gbrain-engine waiting <brain>` counts the pages and vectors that are saved,
+  indexed and waiting. `gbrain-engine finish <brain>` puts in what it can, and fails with the pages' names if anything is still missing, such as
+  the embedding of a page that was loaded without one.
+- **A damaged index.** The keyword files are made again from the store. Embeddings aren't: if their files are damaged, the engine refuses to start and changes nothing. One case it can't tell: a
+  `slots` file that was cut short, as by a copy that stopped halfway. Put the whole file back before anything opens the brain, or load those pages again with their embeddings. Page text is never at risk.
+- **Who can ask.** `gbrain query` on the brain's machine reads everything. `gbrain query --as <member>`, `gbrain serve --stdio-member <member>` and a
+  token over HTTP read as that member. Plain `gbrain serve` over stdio names nobody and reads what isn't private, in the sources that every member
+  gets; whoever can start it on that machine can ask that way. It serves the brain it was told to: with `--brain` or in the folder of a mounted brain, that one's own engine answers.
+- **Who reads what.** The owner adds each member with a line for `load`: `{"change": {"PutMember": {"id": "alice", "sources": ["team"]}}}`. She reads
+  those sources, or without `sources` every one that isn't kept for the owner (`owner_only`) or belongs to another member (`owners`). Two things stay
+  with one person: a page whose frontmatter says `visibility: private`, and a fact saved as private. They are for whoever their source belongs to, or
+  for the brain's owner if it belongs to nobody. A source that is `archived` isn't searched, for anybody. A change of any of this counts from the next question on, and nobody can change it by asking.
+- **One source only: not yet.** The engine searches every source the caller may read, and each result names its own. If `GBRAIN_SOURCE` or a `.gbrain-source` file asks for a
+  single one, `gbrain query` and `gbrain serve` refuse with `engine_capability_missing` instead of answering from the others too. `GBRAIN_SOURCE=__all__` searches all of them.
+- **HTTP.** `gbrain serve --http` answers on 127.0.0.1. `http_tokens` in `config.json` lists each token's SHA-256 and its one member:
+  `[{"sha256": "…", "member": "alice"}]`. It is read again for each request.
+- **Who gets nothing.** An unknown or disabled member, also in a session that is already open: the error is `access_member_disabled`, and the question goes to no embedding model. A token that isn't listed gets 401. A request that names
+  other people or a room (`on_behalf_of`, `room`, `guest`) is refused.
+- **What changes meanwhile.** If a page the caller could read is made private, taken away or purged while a question is answered, or anything the answer rests on is
+  edited, the question starts over. After four times the answer is empty, with `changed_during_query` and `finished: false`: ask again.
+- **What comes back.** Each result has a `citation`: source, slug, revision, chunk, and the bytes of the passage in the page's text. `_meta.retrieval` says
+  which searches ran (`mode`, `arm_statuses`), whether they ran to their end (`finished`, `degraded`) and which engine and commit answered.
+- **Types and dates are arguments.** `types` takes exact page types. `since` and `until` take a day, a moment or an age such as `7d`, and count the day a page is
+  about (`event_date`, `date`, `published`, or a date at the start of its name) in the brain's time zone. The engine reads neither from the
+  question: "last year" is only words to it. The agent turns them into arguments.
+- **Lists.** Without `query`, the answer is every page of the given types and dates, newest first. Whenever types or dates are given, `list` in `_meta.retrieval` names
+  the set, how many pages it has (`total`) and how many of them are here (`shown`). `complete` is true only if all of them are. Otherwise `list.why` says what is
+  in the way: `best_only`, `limit`, `offset`, `token_budget`, `no_such_type`, `undated_pages` or `not_finished`. The
+  `list_coverage` notice says the same in words, as a text block over MCP and on stderr in the command line. Paging with `offset` reaches
+  1,100 pages.
+- **Other names.** The engine also looks for notes that use only another name of what the question names; `_meta.retrieval.names` has each name with the
+  page that has both, as title or in `aliases`. It rates them as if the question had used the name the note uses, and every second result is the next of them. A handle such as `"@alice"` in `aliases` counts with and without its `@` and in any capitals, but not inside an e-mail address. A sentence that says two names are one isn't read. `GBRAIN_SEARCH_STAGES=none` or `search_stages` turns it off. It follows no links and takes no question apart: an agent that needs a second step
+  searches again.
+- **Replaced facts.** If a page in the results has saved facts, written on it or about it, that another fact replaced, `_meta.retrieval.saved_facts` gives each with
+  what holds now and since when (`superseded_by`), five at most for each page. `saved_facts_more` names the pages that have more. The `replaced_facts` notice says the same in words. Which fact
+  replaced which is what was saved, never read from wording: two notes that disagree aren't recognised as a change. A fact that was only ended isn't
+  listed, nor one whose replacement the caller can't read. Search doesn't look for a question's words in saved facts.
+- **Switching a search off.** `GBRAIN_SEARCH_ARMS` or `search_arms` in the config: `hybrid`, `keyword` or `vector`.
+- **Reranking, off unless it is named.** `GBRAIN_SEARCH_RERANK` or `search_rerank`: `llama-server-reranker:<model>`. The model reads the first 25 passages
+  again. It runs at `LLAMA_SERVER_RERANKER_BASE_URL`, on this machine or another; the address must start with `http://`, because the engine has no TLS yet. If it fails, the order stays as it was and
+  `_meta.retrieval.rerank` says why.
+
+What it does differently from the PostgreSQL engine today:
+
+| PostgreSQL and PGLite | rust-next |
+|---|---|
+| Keyword search asks for all words first, then for any. Words are cut to their English stem | Any word counts, weighed by BM25+ over the pages the caller may read, times the share of the question's words that the passage has. So a long passage with all of them usually comes before a short one with most. Only a final s goes: "needs" finds "need" |
+| Titles are searched on their own, as a list beside keywords and vectors | Every passage is found by the words of its page's title too, and the title alone is one more entry in the keyword list. A result says when it matched |
+| Ranks are added up, and mixed with the cosine (0.7 and 0.3) | How well a page fits is added up, not its rank: where its score lies between that of any page and the best one. Keyword points only count for the share of the question's words that the passage has |
+| Title, backlink, salience, recency and intent boosts | None yet |
+| At most 60% of the results from one page type | No such limit, for lists or anything else |
+| Rows carry `page_id` and `chunk_id` | They don't: gaps in the numbers would tell a caller about pages it can't see |
+
 ## Adding a new engine
+
+> **Transitional status and complexity-deletion gate:** Permanent three-engine parity is **not** the destination. PostgreSQL and PGLite remain supported during transition strictly for comparison, migration, and rollback with explicit exit conditions, and GBrain v2 aims to converge on one native Rust engine everywhere rather than adding new permanent storage backends. Every migration review must explicitly answer **"What existing complexity does this allow us to permanently delete?"**, counting complexity removed only when old operational burden is demonstrably eliminated without being recreated elsewhere (`0` deletion credit for database responsibilities transferred into Rust: WAL/crash recovery, transactional locking/concurrency, backup/restore `fsync` hygiene, and hosted replication/HA). See the [reconciled transitional retirement inventory](../architecture/rust-roadmap.md#reconciled-transitional-retirement-inventory) (`0` components authorized for deletion today).
 
 1. Create `src/core/<name>-engine.ts` implementing `BrainEngine`
 2. Add a case to `constructEngine` in `src/core/engine-construct.ts`, which `createEngine` and `openEngine`

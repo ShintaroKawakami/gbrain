@@ -77,10 +77,11 @@ export const WRITE_MAP: Record<string, WriteSpec> = {
   restorePage: { tables: ['pages'], plan: (a) => [pages(a[0], a[1]?.sourceId)] },
   purgeDeletedPages: { tables: ['pages', 'owner_only_marks', 'slug_aliases', 'page_aliases', 'slug_rename_history', 'open_loops'], plan: (a) => (a[1]?.dryRun ? [] : null) },
   updateSlug: {
-    tables: ['pages', 'slug_aliases', 'slug_rename_history', 'page_versions', 'page_aliases', 'facts', 'fact_withdrawals', 'owner_only_marks'],
-    // A rename also snapshots the page, rebinds facts, aliases and withdrawals to the new slug, and can delete a fact on either slug.
+    tables: ['pages', 'slug_aliases', 'slug_rename_history', 'page_versions', 'page_aliases', 'facts', 'fact_withdrawals', 'owner_only_marks', 'chronicle_page_state', 'derived_generations'],
+    // A rename also snapshots the page, rebinds facts, aliases, withdrawals, chronicle ledger slugs and event generations to the new slug, and can delete a fact or a held result on either slug.
     plan: (a) => [
-      pages(a[1], a[2]?.sourceId), ...whole('slug_aliases', 'slug_rename_history', 'page_aliases', 'fact_withdrawals'), child('page_versions', a[0], a[2]?.sourceId),
+      pages(a[1], a[2]?.sourceId), ...whole('slug_aliases', 'slug_rename_history', 'page_aliases', 'fact_withdrawals', 'derived_generations'),
+      child('page_versions', a[0], a[2]?.sourceId), child('chronicle_page_state', a[0], a[2]?.sourceId),
       ...[a[0], a[1]].flatMap((slug) => ['entity_slug', 'source_markdown_slug'].map((column): Target => ({ relation: 'facts', sel: { [column]: slug }, del: true }))), ...OWNER_MARKS,
     ],
   },
@@ -247,7 +248,7 @@ export const IGNORED_WRITE_MEMBERS: ReadonlySet<string> = new Set([
 /** Members that run caller SQL; the wrapper parses it (sql-writes.ts). */
 export const RAW_MEMBERS: ReadonlySet<string> = new Set(['executeRaw', 'executeRawDirect']);
 
-const READ_PREFIX = /^(get|list|count|find|search|read|resolve|has|is|sum|cosines|traverse|relational|batchLoad|discover|load)/;
+const READ_PREFIX = /^(get|list|count|find|search|read|resolve|has|is|sum|cosines|traverse|relational|batchLoad|discover|load)(?=[A-Z]|$)/;
 /** Read-only members whose names do not start with a read prefix (search-read helpers). */
 export const READ_ONLY_MEMBERS: ReadonlySet<string> = new Set([
   'factsOrAliasesMayMatch', 'maxConversationRowNum', 'scanUnfencedFactRows',
@@ -260,7 +261,7 @@ export const READ_ONLY_MEMBERS: ReadonlySet<string> = new Set([
   'edgeValidityCounts', 'linkRelationshipKeysForPages', 'probePageTypes', 'staleLinkRelationshipKeys',
   'probePurgeDerivations', 'lockLivePagesByKey', 'pickValidTimeEdition', 'pageAwaitsRederive',
   'activeEmbeddingColId', 'aliasCanonicalRefs', 'generatedPagesIn', 'livePageIdsAt', 'pageCollapseFacts', 'pagesLinkingTo',
-  'slugsEndingIn', 'supersedingPageSlugs',
+  'slugsEndingIn', 'supersedingPageSlugs', 'supersedingPageEdges',
   'dailyDecideSpend', 'decideConflictNoEntityCounts', 'decideSlotUsage',
   'normalizeFenceLines', 'hasNotifierCoverage', 'sampleDefaultHashTwinSlugs', 'sampleEffectiveDates', 'sampleEffectiveDateSources', 'sampleImportedDirSlugs', 'sharedSkillPackTablePresent',
   'storedTimelineRowsByPageIds',
@@ -372,6 +373,7 @@ export const UNMAPPED_WRITE_MEMBERS: ReadonlySet<string> = new Set([
   'deleteOauthRefreshToken',
   'deleteOauthTokenByHash',
   'deleteOpCheckpointPaths',
+  'issueOauthTokens',
   'deleteOriginHoldRows',
   'deletePageStagings',
   'deletePurgeOpenLoops',

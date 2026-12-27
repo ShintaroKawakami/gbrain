@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { runPhaseConsolidate } from '../src/core/cycle/phases/consolidate.ts';
 import { produceEntitylessFactProposals } from '../src/core/cycle/entityless-proposals.ts';
+import { assertEntitylessProposalCurrent } from '../src/core/persistence/entityless-proposal-evidence.ts';
 import { dispatchToolCall } from '../src/mcp/dispatch.ts';
 import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
 import { stableJson } from '../src/core/persistence/digest.ts';
@@ -58,15 +59,16 @@ async function seedTarget(slug: string, visibility: 'world' | 'private' = 'world
 }
 
 async function seedFact(options: { sourceId?: string; text: string; visibility?: 'world' | 'private'; validFrom?: string;
-  session?: string; embedding?: string | null; vectorComponent?: number }): Promise<number> {
+  session?: string; embedding?: string | null; vectorComponent?: number; pageSlug?: string }): Promise<number> {
   const sourceId = options.sourceId ?? 'default';
   const rows = await engine.executeRaw<{ id: number }>(`INSERT INTO facts
       (source_id,entity_slug,fact,kind,visibility,notability,valid_from,source,source_session,confidence,
-       embedding,embedded_at,embedding_model,embedded_text_hash)
+       embedding,embedded_at,embedding_model,embedded_text_hash,source_markdown_slug)
     VALUES ($1,NULL,$2,'fact',$3,'medium',$4::timestamptz,'entityless-test',$5,0.8,$6::vector,$4::timestamptz,
-      'openai:text-embedding-3-large',md5($2)) RETURNING id`,
+      'openai:text-embedding-3-large',md5($2),$7) RETURNING id`,
   [sourceId, options.text, options.visibility ?? 'world', options.validFrom ?? oldTimestamp(),
-    options.session ?? `session-${options.text}`, options.embedding === undefined ? unitVector(options.vectorComponent) : options.embedding]);
+    options.session ?? `session-${options.text}`, options.embedding === undefined ? unitVector(options.vectorComponent) : options.embedding,
+    options.pageSlug ?? null]);
   return Number(rows[0]!.id);
 }
 
@@ -366,4 +368,82 @@ test('the internal opt-in requires a concrete source and a nonblank explicit tar
   expect(missingSource.error?.code).toBe('entityless_proposal_scope_required');
   expect(missingTarget.error?.code).toBe('entityless_proposal_scope_required');
   expect(await engine.executeRaw("SELECT id FROM take_proposals WHERE prompt_version='entityless-fact-review-v1'")).toHaveLength(0);
+}));
+
+test('facts only another member can read never enter entityless proposals or their evidence', async () => isolated(async () => {
+  await engine.putPage('memory/members/bob-example', {
+    type: 'note', title: 'Bob member page', compiled_truth: 'Only bob reads this member page.',
+    frontmatter: { readable_by: ['member:bob-example'] },
+  }, { sourceId: 'default' });
+  await engine.putPage('notes/bob-only', {
+    type: 'note', title: 'Reader-named page', compiled_truth: 'Only bob reads this page.',
+    frontmatter: { readable_by: ['member:bob-example'] },
+  }, { sourceId: 'default' });
+  await engine.putPage('notes/private-origin', {
+    type: 'note', title: 'Private origin page', compiled_truth: 'A private page a world fact came from.',
+    frontmatter: { visibility: 'private' },
+  }, { sourceId: 'default' });
+  const target = await seedTarget('notes/reader-scope-target');
+  expect(target.revision).toBeTruthy();
+
+  const memberPageIds: number[] = [];
+  for (let index = 0; index < 3; index++) {
+    memberPageIds.push(await seedFact({ text: `member page synthetic fact ${index}`, pageSlug: 'memory/members/bob-example' }));
+  }
+  const readerPageIds: number[] = [];
+  for (let index = 0; index < 3; index++) {
+    readerPageIds.push(await seedFact({ text: `reader page synthetic fact ${index}`, pageSlug: 'notes/bob-only' }));
+  }
+  const privateOriginIds: number[] = [];
+  for (let index = 0; index < 3; index++) {
+    privateOriginIds.push(await seedFact({ text: `private origin synthetic fact ${index}`, pageSlug: 'notes/private-origin' }));
+  }
+  const eligibleIds: number[] = [];
+  for (let index = 0; index < 3; index++) {
+    eligibleIds.push(await seedFact({ text: `eligible synthetic fact ${index}` }));
+  }
+
+  const result = await produceEntitylessFactProposals(engine, { sourceId: 'default', targetSlug: 'notes/reader-scope-target' });
+  expect(result.inserted).toBe(1);
+  const proposals = await engine.executeRaw<{ id: number; evidence: unknown }>(
+    "SELECT id,evidence FROM take_proposals WHERE prompt_version='entityless-fact-review-v1' ORDER BY id");
+  expect(proposals).toHaveLength(1);
+  const evidence = readEvidence(proposals[0]!.evidence);
+  const proposedIds = (evidence.facts as Array<Record<string, unknown>>).map(fact => Number(fact.id)).sort((a, b) => a - b);
+  expect(proposedIds).toEqual([...eligibleIds].sort((a, b) => a - b));
+  expect(proposedIds.some(id => memberPageIds.includes(id))).toBe(false);
+  expect(proposedIds.some(id => readerPageIds.includes(id))).toBe(false);
+  expect(proposedIds.some(id => privateOriginIds.includes(id))).toBe(false);
+  const phase = await runPhaseConsolidate(engine, { sourceId: 'default', entitylessProposalTargetSlug: 'notes/reader-scope-target' });
+  expect(phase.details.entityless_proposals_created).toBe(0);
+}));
+
+test('an existing proposal whose facts a reader-named page now holds fails its evidence recheck', async () => isolated(async () => {
+  await seedTarget('notes/gained-readers-target');
+  const factIds: number[] = [];
+  for (let index = 0; index < 3; index++) {
+    factIds.push(await seedFact({ text: `gained readers synthetic fact ${index}`, pageSlug: 'notes/gained-readers' }));
+  }
+  const first = await produceEntitylessFactProposals(engine, { sourceId: 'default', targetSlug: 'notes/gained-readers-target' });
+  expect(first.inserted).toBe(1);
+  const [record] = await engine.executeRaw<{ id: number; source_id: string; page_slug: string; claim_text: string;
+    kind: string; holder: string; weight: number; status: string; evidence: unknown }>(
+    "SELECT id,source_id,page_slug,claim_text,kind,holder,weight,status,evidence FROM take_proposals WHERE prompt_version='entityless-fact-review-v1' ORDER BY id");
+  expect(record).toBeTruthy();
+  expect((readEvidence(record!.evidence).facts as Array<Record<string, unknown>>).map(fact => Number(fact.id)).sort((a, b) => a - b))
+    .toEqual([...factIds].sort((a, b) => a - b));
+
+  // The origin page appears and names a single other reader: the facts are unchanged
+  // bytes, but they now sit where only that member can read them.
+  await engine.putPage('notes/gained-readers', {
+    type: 'note', title: 'Gained readers', compiled_truth: 'Only bob reads this page.',
+    frontmatter: { readable_by: ['member:bob-example'] },
+  }, { sourceId: 'default' });
+
+  await expect(assertEntitylessProposalCurrent(engine, record!)).rejects.toThrow('The source facts changed after review');
+  // The producer no longer covers them either, so no fresh proposal regenerates.
+  expect((await produceEntitylessFactProposals(engine, { sourceId: 'default', targetSlug: 'notes/gained-readers-target' })).inserted).toBe(0);
+  expect((await engine.executeRaw<{ id: number }>(
+    "SELECT id FROM take_proposals WHERE prompt_version='entityless-fact-review-v1' ORDER BY id")).map(row => Number(row.id)))
+    .toEqual([Number(record!.id)]);
 }));
