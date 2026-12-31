@@ -192,7 +192,7 @@ async function served(publishSkills: boolean): Promise<Operation[]> {
 }
 
 const SERVED_CORE_MAX_MODEL_CHARS = 16_885; // GBRA-2098: +until on recall (prev 16,800); GBRA-2134: +content_origin on remember (prev 16,500)
-const SERVED_CORE_MAX_JSON_CHARS = 18_510; // #13137: +_meta result size on get_page, which clients read and models never see (prev 18,455); GBRA-2098: +until on recall (prev 18,370); GBRA-2134: +content_origin on remember (prev 18,000)
+const SERVED_CORE_MAX_JSON_CHARS = 18_593; // JTT: upstream 18,510 + 83 (same remember annotations delta as SERVED_STARTER_MAX_JSON_CHARS, #24/#25; annotations only, so the model-visible and token ceilings stay upstream's) — #13137: +_meta result size on get_page, which clients read and models never see (prev 18,455); GBRA-2098: +until on recall (prev 18,370); GBRA-2134: +content_origin on remember (prev 18,000)
 const SERVED_CORE_MAX_TOKENS = 5_000;
 
 describe('served core tool list (<5K token profile for non-reloading hosts)', () => {

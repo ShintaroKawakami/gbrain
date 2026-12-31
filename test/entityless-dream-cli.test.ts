@@ -123,7 +123,8 @@ test('the explicit source-id alias threads the target, identical target repeats 
 
   const run = await runDream(engine, ['--dir', brainDir, '--phase', 'consolidate', '--source-id', 'default',
     '--entityless-proposal-target', 'notes/cli-target', '--entityless-proposal-target', ' notes/cli-target ', '--json']);
-  expect(run?.phases.map(phase => phase.phase)).toEqual(['consolidate']);
+  // JTT: 'consolidate' is no longer in upstream's CyclePhase union; compare it as a plain string.
+  expect(run?.phases.map((phase): string => phase.phase)).toEqual(['consolidate']);
   expect(run?.phases[0]?.details.entityless_proposals_created).toBe(1);
   expect(await proposalCount()).toBe(1);
   expect(JSON.stringify(await engine.executeRaw(`SELECT id,source_id,entity_slug,fact,valid_from,valid_until,expired_at,
