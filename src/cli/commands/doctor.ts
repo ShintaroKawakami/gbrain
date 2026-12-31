@@ -5,32 +5,38 @@
  */
 import { finishCliTeardown, setCliExitVerdict } from '../../core/cli-force-exit.ts';
 import { getDbUrlSource, isThinClient, loadConfig } from '../../core/config.ts';
+import { tryLoadConfig } from '../safe-config.ts';
 import {
   classifyPgAccessError as classifyDbAccessError,
   formatDbAccessMarker as formatDbMarker,
   shouldEmitDbAccessMarker,
 } from '../../core/pg-access-classify.ts';
 import type { BrainEngine } from '../../core/engine.ts';
+import { isRustNext } from '../../core/rust-next/kind.ts';
+import { rustNextRefusal } from '../../core/rust-next/refusal.ts';
 import type { CliDispatchContext } from '../command-table.ts';
+
+/** The opt-in Rust engine has no database to connect to: the `connection` check asks it. */
+const asksRust = (ctx: CliDispatchContext) => isRustNext(tryLoadConfig()) && (ctx.dbMarkerBrainId() ?? 'host') === 'host';
 
 export async function run(args: string[], ctx: CliDispatchContext): Promise<void> {
   const { connectEngine, dbMarkerBrainId } = ctx;
   // W4: --alert runs the page class alone (the alert tier) under its own budget unless --tier / --only / --budget-ms say otherwise.
   const alert = args.includes('--alert');
-  if (alert) args = (await import('../../commands/doctor/alert.ts')).alertRunArgs(args);
+  if (alert) args = (await import('../../commands/doctor/alert.ts')).alertRunArgs(args, asksRust(ctx));
   // Multi-topology v1: thin-client doctor. When `~/.gbrain/config.json`
   // has remote_mcp set, every DB-bound check is irrelevant. Route to the
   // outbound-HTTP probe set in `src/core/doctor-remote.ts` and return
   // before any local-engine work.
-  const cfgForDoctor = loadConfig();
+  const cfgForDoctor = tryLoadConfig();
   if (isThinClient(cfgForDoctor)) {
     // #6696 B2: --tier, or --only naming brain checks, asks the serve (run_doctor / get_brain_health) or hands off; never the full report.
-    const { parseOnlyChecks, doctorCheckNames } = await import('../../commands/doctor/registry.ts');
+    const { parseOnlyChecks, remoteCheckNames } = await import('../../commands/doctor/registry.ts');
     const only = parseOnlyChecks(args);
     const tier = args.find((a, i) => args[i - 1] === '--tier') ?? args.find((a) => a.startsWith('--tier='))?.slice('--tier='.length);
     const { parseDoctorPriority } = await import('../../commands/doctor/budget.ts');
     const priority = parseDoctorPriority(args);
-    if (tier !== undefined || priority !== 'all' || (only && only.size > 0 && [...only].every((n) => doctorCheckNames().has(n)))) {
+    if (tier !== undefined || priority !== 'all' || (only && only.size > 0 && [...only].every((n) => remoteCheckNames().has(n)))) {
       const { runScopedRemoteDoctor } = await import('../../core/doctor-remote-tier.ts');
       await runScopedRemoteDoctor(cfgForDoctor!, { tier, only, json: args.includes('--json'), label: args.filter((a) => a !== '--json').join(' '), alert, priority });
       return;
@@ -47,10 +53,20 @@ export async function run(args: string[], ctx: CliDispatchContext): Promise<void
   let releaseGuard = (): void => {};
   if (await doctorWillConnect(args)) {
     const { missingBrainRefusal, refuseMissingBrain, guardMissingBrainAtLock } = await import('../../commands/doctor/missing-brain.ts');
-    const brainId = dbMarkerBrainId() ?? 'host';
-    const refusal = missingBrainRefusal(brainId);
-    if (refusal) { await refuseMissingBrain(args, refusal); return; }
-    releaseGuard = guardMissingBrainAtLock(brainId);
+    let brainId = dbMarkerBrainId();
+    if (!brainId) {
+      const { resolveBrainId } = await import('../../core/brain-resolver.ts');
+      try {
+        brainId = resolveBrainId(null);
+      } catch { // silent-read-ok: malformed mounts.json leaves brainId undefined so doctor never assumes host; strict connect reports the mounts error
+        brainId = undefined;
+      }
+    }
+    if (brainId) {
+      const refusal = missingBrainRefusal(brainId);
+      if (refusal) { await refuseMissingBrain(args, refusal); return; }
+      releaseGuard = guardMissingBrainAtLock(brainId);
+    }
   }
   try {
     await runLocalDoctor(args, ctx);
@@ -73,6 +89,9 @@ const isMissingBrainRefusal = (e: unknown): boolean => (e as { code?: unknown } 
 /** The local-engine doctor (everything after the thin-client route and the missing-brain refusal). */
 async function runLocalDoctor(args: string[], ctx: CliDispatchContext): Promise<void> {
   const { connectEngine, dbMarkerBrainId } = ctx;
+  const rustNext = asksRust(ctx);
+  const missing = rustNext && ['--remediation-plan', '--remediate', '--locks'].find((flag) => args.includes(flag));
+  if (missing) throw rustNextRefusal(`\`gbrain doctor ${missing}\``);
 
   // v0.36+ brain-health-100: --remediation-plan and --remediate go
   // through dedicated functions that compute from engine.getHealth()
@@ -104,8 +123,8 @@ async function runLocalDoctor(args: string[], ctx: CliDispatchContext): Promise<
   // Doctor runs filesystem checks first (no DB needed), then DB checks.
   // --fast skips DB checks entirely.
   const { runDoctor } = await import('../../commands/doctor.ts');
-  if (await runDoctorOnly(args, connectEngine, runDoctor, deadline)) return;
-  if (args.includes('--fast')) {
+  if (await runDoctorOnly(args, connectEngine, runDoctor, deadline, rustNext)) return;
+  if (args.includes('--fast') || rustNext) {
     // Pass the DB URL source so doctor can tell "no config at all" from
     // "user chose --fast while config is present".
     await runDoctor(null, args, getDbUrlSource(), undefined, deadline);
@@ -120,10 +139,8 @@ async function runLocalDoctor(args: string[], ctx: CliDispatchContext): Promise<
     // teardown are a pre-existing class, tracked as a TODOS.md follow-up.
     let eng: BrainEngine | null = null;
     try {
-      // #4364: --no-migrate keeps doctor observational — probeOnly skips
-      // connectEngine's auto-migrate block so a clean/behind DB is reported
-      // on as-is instead of being migrated before the health checks run.
-      eng = await connectEngine({ probeOnly: args.includes('--no-migrate') });
+      const previewFix = args.includes('--fix') && args.includes('--dry-run');
+      eng = await connectEngine({ probeOnly: previewFix || args.includes('--no-migrate') });
       await runDoctor(eng, args, undefined, undefined, deadline);
     } catch (e) {
       if (isMissingBrainRefusal(e)) throw e;
@@ -141,7 +158,7 @@ async function runLocalDoctor(args: string[], ctx: CliDispatchContext): Promise<
       // db-availability loop: doctor is what agents run when things break —
       // the marker here feeds the skills/db-repair trigger. Best-effort.
       try {
-        const d = classifyDbAccessError(e, { url: loadConfig()?.database_url ?? null, brainId: dbMarkerBrainId() });
+        const d = classifyDbAccessError(e, { url: tryLoadConfig()?.database_url ?? null, brainId: dbMarkerBrainId() });
         if (d.reason !== 'unknown' && shouldEmitDbAccessMarker()) {
           console.error(`${formatDbMarker(d)}\n${d.remediation} Run: gbrain db-repair`);
         }
@@ -215,6 +232,7 @@ async function runDoctorOnly(
   connectEngine: CliDispatchContext['connectEngine'],
   runDoctor: typeof import('../../commands/doctor.ts').runDoctor,
   deadline: import('../../commands/doctor/budget.ts').DoctorDeadline,
+  noDatabase: boolean,
 ): Promise<boolean> {
   const { parseOnlyChecks, doctorCheckNames, onlyNeedsEngine } = await import('../../commands/doctor/registry.ts');
   const only = parseOnlyChecks(args);
@@ -235,7 +253,7 @@ async function runDoctorOnly(
     setCliExitVerdict(out.exitCode);
     return true;
   }
-  if (!onlyNeedsEngine(only)) {
+  if (noDatabase || !onlyNeedsEngine(only)) {
     await runDoctor(null, args, getDbUrlSource(), undefined, deadline);
     return true;
   }

@@ -9,14 +9,21 @@
 // real gateway. The default judge calls the chat gateway and classifies every
 // failure (no provider, provider error, refusal, truncation, unparseable
 // output) so none is ever recorded as a genuine no_events answer.
+import { isoDay } from './event-day.ts';
+export { isoDay } from './event-day.ts';
 import type { BrainEngine } from '../engine.ts';
 import { matchingCloseBracket } from '../llm-json.ts';
 import { maintenancePreflight } from '../persistence/prepared-maintenance.ts';
 import { parseConversation } from '../conversation-parser/parse.ts';
 import { isSegmentedPage } from '../page-body/page-shape.ts';
+import { readTypedPage } from '../transcripts/pasted-turns.ts';
+import type { Page } from '../types.ts';
 import { chroniclePageDate } from './eligibility.ts';
 import { chronicleSettings } from './config.ts';
 import { CHRONICLE_EXTRACTOR_VERSION } from './contract.ts';
+import { stripProtectedFencesForLlmExtraction } from '../facts/durable-coverage.ts';
+import { protectedRegions } from '../fence-scan.ts';
+import { PROTECTED_PAIRS } from '../remote-body.ts';
 import { digest, sha256 } from '../persistence/digest.ts';
 import { buildChronicleEvent, pinDepth, publishChronicleGeneration, type BuiltChronicleEvent } from './publish.ts';
 import { diagnoseMalformedProposals, type MalformedProposalDiagnostics } from './proposal-diagnostics.ts';
@@ -50,7 +57,7 @@ export interface ChronicleJudgeResult {
    */
   failure?: 'truncated' | 'parse_failed' | 'llm_unavailable' | 'chat_error' | 'refused';
 }
-export type ChronicleJudge = (input: ChronicleJudgeInput) => Promise<ChronicleJudgeResult>;
+export type ChronicleJudge = (input: ChronicleJudgeInput, opts?: { signal?: AbortSignal }) => Promise<ChronicleJudgeResult>;
 
 /**
  * Proposals refused before publication, never written:
@@ -85,21 +92,6 @@ function normalizeKind(k: string): string {
   return KIND_VOCAB.has(n) ? n : 'event';
 }
 
-/** Resolve a when value to a stable YYYY-MM-DD at the pinned timezone. */
-export function isoDay(when: string, tz: string): string {
-  if (/^\d{4}-\d{2}-\d{2}$/.test(when)) return when;
-  const d = new Date(when);
-  if (Number.isNaN(d.getTime())) return when.slice(0, 10);
-  if (tz === 'UTC') return d.toISOString().slice(0, 10);
-  try {
-    return new Intl.DateTimeFormat('en-CA', {
-      timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
-    }).format(d);
-  } catch {
-    return d.toISOString().slice(0, 10);
-  }
-}
-
 /** PARSE BARRIER: a proposal must fully validate before ANY DB write. */
 export function isValidProposal(e: unknown): e is ChronicleEventProposal {
   if (!e || typeof e !== 'object') return false;
@@ -130,6 +122,8 @@ export interface ChronicleJudgeContext {
   attendees: string[];
   /** The instants that date the page itself: its own date (eligibility's), a meeting's end, a conversation's last message. */
   pageDates: Date[];
+  /** The judge doesn't read all of the page's own text: it is longer than JUDGE_BODY_CHARS, or a table marker without its end hides the rest. */
+  bodyTruncated: boolean;
 }
 
 /** A date-only value (YYYY-MM-DD, stored as midnight UTC) is its own day; an instant is its day in `tz`. */
@@ -226,6 +220,12 @@ function asDate(value: unknown): Date | null {
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
+/** The page's own date (eligibility's). */
+function pageOwnDate(page: { effective_date?: unknown; effective_date_source?: string | null; frontmatter?: Record<string, unknown> | null }): Date | null {
+  return chroniclePageDate({ effectiveDate: page.effective_date as Date | string | null | undefined,
+    effectiveDateSource: page.effective_date_source ?? null, frontmatter: page.frontmatter ?? {} });
+}
+
 /**
  * The judge input for one immutable depth snapshot (E5: the judge never re-reads the page). `lastMessage` is the
  * body's last message time when the caller read the body itself (a segmented page, block by block); `compiled_truth`
@@ -243,14 +243,31 @@ export function chronicleJudgeContext(page: { slug: string; type: string; title:
     : null;
   const attendees = collectAttendees(fm);
   const body = page.compiled_truth ?? '';
-  const own = chroniclePageDate({ effectiveDate: page.effective_date as Date | string | null | undefined,
-    effectiveDateSource: page.effective_date_source ?? null, frontmatter: fm });
+  const own = pageOwnDate(page);
   const last = lastMessage !== undefined ? lastMessage : lastMessageAt(body, own?.toISOString().slice(0, 10));
   const pageDates = [own, asDate(fm.end), last].filter((d): d is Date => d !== null);
+  // As fact extraction does: the judge reads the page's own text, not its facts and takes tables.
+  const ownText = stripProtectedFencesForLlmExtraction(body);
   return {
     effectiveDate, attendees, pageDates,
-    input: { slug: page.slug, type: page.type, title: page.title, body, effectiveDate, attendees },
+    bodyTruncated: ownText.length > JUDGE_BODY_CHARS || protectedRegions(body, PROTECTED_PAIRS).truncatedAt !== -1,
+    input: { slug: page.slug, type: page.type, title: page.title, body: ownText, effectiveDate, attendees },
   };
+}
+
+/**
+ * An inline page as the judge reads it (#13335): its stored `body` without pastes, which are someone else's words, so the
+ * judge's window covers what the user typed, also after a long paste. The tables stay in, so chronicleJudgeContext still sees one without its end.
+ * `lastMessage` still counts every stored message when the text changed; undefined leaves it to chronicleJudgeContext.
+ * `bodyTruncated`: a table in the changed text counts as a cut, because two quoted table markers can meet once the paste
+ * between them is gone, and the typed text there would be cut as a table the page does not have.
+ */
+export async function typedJudgePage(engine: BrainEngine, stored: Page): Promise<{ page: Page; lastMessage: Date | null | undefined; bodyTruncated: boolean }> {
+  const body = stored.compiled_truth ?? '';
+  const typed = await readTypedPage(engine, stored, body);
+  if (typed === body) return { page: stored, lastMessage: undefined, bodyTruncated: false };
+  return { page: { ...stored, compiled_truth: typed }, lastMessage: lastMessageAt(body, pageOwnDate(stored)?.toISOString().slice(0, 10)),
+    bodyTruncated: stripProtectedFencesForLlmExtraction(typed) !== typed };
 }
 
 /** Proposals → event pages for one depth snapshot; proposals the page cannot support, then those past the cap, are dropped first. */
@@ -284,7 +301,8 @@ export async function runChronicleExtract(
   const maxEvents = opts.maxEvents ?? (await chronicleSettings(engine)).maxEventsPerPage;
   const snapshot = await engine.readPageSnapshot(opts.slug, { sourceId });
   if (!snapshot) return { slug: opts.slug, status: 'skipped', events_written: 0, reason: 'page_not_found' };
-  const ctx = chronicleJudgeContext(snapshot.page);
+  const read = await typedJudgePage(engine, snapshot.page);
+  const ctx = chronicleJudgeContext(read.page, read.lastMessage);
   // #5523: a managed brain refuses the legacy putPage/projection writers.
   // Claim maintenance authority before judge spend; null when unmanaged.
   const maintenance = await maintenancePreflight(engine, sourceId);
@@ -312,7 +330,7 @@ export async function runChronicleExtract(
   const pin = await pinDepth(engine, snapshot);
   const built = buildChronicleEvents(proposals, ctx, { slug: pin.slug, visibility: pin.visibility, contentHash: pin.contentHash },
     { tz, now: new Date(), maxEvents });
-  const bodyTruncated = isSegmentedPage(snapshot.page) || ctx.input.body.length > JUDGE_BODY_CHARS;
+  const bodyTruncated = isSegmentedPage(snapshot.page) || read.bodyTruncated || ctx.bodyTruncated;
   const generation = await publishChronicleGeneration(engine, {
     sourceId, pin, maintenance, decisionRequestId: null, signal: opts.signal, events: built.events,
     replaces: replacesPreviousGeneration(built, bodyTruncated),
@@ -355,7 +373,11 @@ export async function chronicleJudgeMaxTokens(engine: BrainEngine): Promise<numb
 }
 
 export function defaultJudge(engine: BrainEngine): ChronicleJudge {
-  return async (input) => {
+  return async (input, opts) => {
+    const signal = opts?.signal;
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : Object.assign(new Error('chronicle judge aborted'), { name: 'AbortError' });
+    }
     const { isAvailable, chat } = await import('../ai/gateway.ts');
     // #2608: a missing chat provider used to return a bare `{events: []}` —
     // indistinguishable from "the judge read the page and found no events",
@@ -384,14 +406,18 @@ export function defaultJudge(engine: BrainEngine): ChronicleJudge {
             `Known attendees: ${input.attendees.slice(0, 10).join(', ') || '(none)'}.\nExtract the events.`,
         }],
         maxTokens,
+        ...(signal ? { abortSignal: signal } : {}),
       });
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error ? signal.reason : Object.assign(new Error('chronicle judge aborted'), { name: 'AbortError' });
+      }
       if (res.stopReason === 'refusal' || res.stopReason === 'content_filter') return { events: [], failure: 'refused' };
       // #2606: output hit the token cap — the JSON array is cut mid-stream.
       // Do NOT feed it to the parser as if complete; surface the truncation.
       if (res.stopReason === 'length') return { events: [], failure: 'truncated' };
       text = res.text;
     } catch (err) {
-      if ((err as Error)?.name === 'AbortError') throw err;
+      if (signal?.aborted || (err as Error)?.name === 'AbortError') throw err;
       // A budget refusal is the caller's to classify (no_pricing / cap), not a provider failure.
       if ((err as { tag?: string })?.tag === 'BUDGET_EXHAUSTED') throw err;
       return { events: [], failure: 'chat_error' };

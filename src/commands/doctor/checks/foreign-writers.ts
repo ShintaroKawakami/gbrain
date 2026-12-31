@@ -129,15 +129,27 @@ function checkoutOf(repo: Repo, gitDir: string | null): string {
 
 async function repositories(engine: BrainEngine): Promise<{ repos: Repo[]; skipped: string[] }> {
   const roots = new Map<string, string[]>(await sourceRoots(engine));
+  const configuredRoots = new Set(roots.keys());
+  const ownHostRoots = new Set<string>();
+  const foreignHostRoots = new Set<string>();
+  const boundSources = new Set<string>();
+  /** #14819: this host's worktrees no source writes to any more (retired, or bound to no source of a brain that binds its sources). */
+  const idleRoots = new Set<string>();
   try {
     const hostId = existingHostIdFor(engine);
-    if (hostId) {
-      for (const row of await engine.executeRaw<{ local_path: string; source_id: string | null }>(
-        `SELECT h.local_path, s.source_id FROM persistence_host_bindings h LEFT JOIN persistence_source_bindings s ON s.worktree_id=h.worktree_id
-          WHERE h.host_id=$1::uuid AND h.local_path IS NOT NULL ORDER BY h.local_path`, [hostId])) {
+    const sql = hostId
+      ? `SELECT (h.host_id = $1::uuid) AS is_self, h.local_path, s.source_id, w.state='retired' AS retired FROM persistence_host_bindings h JOIN persistence_worktrees w ON w.id=h.worktree_id LEFT JOIN persistence_source_bindings s ON s.worktree_id=h.worktree_id WHERE h.local_path IS NOT NULL ORDER BY h.local_path`
+      : `SELECT false AS is_self, h.local_path, s.source_id, w.state='retired' AS retired FROM persistence_host_bindings h JOIN persistence_worktrees w ON w.id=h.worktree_id LEFT JOIN persistence_source_bindings s ON s.worktree_id=h.worktree_id WHERE h.local_path IS NOT NULL ORDER BY h.local_path`;
+    const rows = await engine.executeRaw<{ is_self: boolean; local_path: string; source_id: string | null; retired: boolean }>(sql, hostId ? [hostId] : []);
+    for (const row of rows) if (row.source_id) boundSources.add(row.source_id);
+    for (const row of rows) {
+      if (row.is_self) {
+        (!configuredRoots.has(row.local_path) && (row.retired || (!row.source_id && boundSources.size > 0)) ? idleRoots : ownHostRoots).add(row.local_path);
         const ids = roots.get(row.local_path) ?? [];
         if (row.source_id && !ids.includes(row.source_id)) ids.push(row.source_id);
         roots.set(row.local_path, ids);
+      } else {
+        foreignHostRoots.add(row.local_path);
       }
     }
   } catch { /* an embedded engine without a host id, or a brain without the managed tables */ }
@@ -145,7 +157,13 @@ async function repositories(engine: BrainEngine): Promise<{ repos: Repo[]; skipp
   const skipped: string[] = [];
   if (roots.size > MAX_ROOTS) skipped.push(`${roots.size - MAX_ROOTS} source root(s) past the ${MAX_ROOTS}-root scan cap were not scanned`);
   for (const [root, ids] of [...roots].slice(0, MAX_ROOTS)) {
-    if (!existsSync(root)) continue;
+    if (!existsSync(root)) {
+      const boundElsewhere = !ownHostRoots.has(root) && (
+        foreignHostRoots.has(root) || (ids.length > 0 ? ids.every(id => boundSources.has(id)) : idleRoots.has(root))
+      );
+      if (!boundElsewhere) skipped.push(`${root} is missing or inaccessible`);
+      continue;
+    }
     const probe = gitRun(root, ['rev-parse', '--show-toplevel', '--absolute-git-dir']);
     const out = probe.out?.split('\n');
     if (!out?.[0] || !out[1]) {

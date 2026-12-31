@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { operations, OperationError, type OperationContext } from '../src/core/operations.ts';
-import { importFromContent } from '../src/core/import-file.ts';
+import { importCodeFile, importFromContent } from '../src/core/import-file.ts';
 import { runExtractFacts } from '../src/core/cycle/extract-facts.ts';
 import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
 import { _resetWriteThroughCacheForTest } from '../src/core/write-through.ts';
@@ -56,6 +56,17 @@ beforeEach(async () => {
 });
 
 describe('page purge', () => {
+  test('a code file whose call graph the database refused stays purged when the same file is imported again', async () => {
+    const code = 'export function alpha() { return beta(); }\n\nexport function beta() { return 1; }\n';
+    await engine.executeRaw(`CREATE FUNCTION refuse_edge() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RAISE EXCEPTION 'refused' USING ERRCODE='40001'; END $f$`);
+    await engine.executeRaw('CREATE TRIGGER refuse_edge BEFORE INSERT ON code_edges_symbol FOR EACH ROW EXECUTE FUNCTION refuse_edge()');
+    try { await expect(importCodeFile(engine, 'src/x.ts', code, { noEmbed: true })).rejects.toMatchObject({ code: '40001' }); }
+    finally { await engine.executeRaw('DROP FUNCTION refuse_edge() CASCADE'); }
+    expect(await purgePage('src-x-ts')).toMatchObject({ status: 'purged' });
+    expect(await errorText(importCodeFile(engine, 'src/x.ts', code, { noEmbed: true }))).toContain('purged_content');
+    expect(await engine.getPage('src-x-ts')).toBeNull();
+  });
+
   test('sweeps every page-keyed store, deletes the blob after commit and reports counts', async () => {
     await importFromContent(engine, SLUG, CONTENT, { noEmbed: true, sourceId: 'default' });
     await runExtractFacts(engine, { slugs: [SLUG] });
@@ -71,8 +82,8 @@ describe('page purge', () => {
     await engine.executeRaw(`INSERT INTO open_loops(source_id,dedup_key,loop_type,summary,page_slug,status,detector,confidence)
       VALUES ('default','k1','commitment_owed_by_me','Rotate the key',$1,'open','manual',0.9)`, [SLUG]);
     await engine.executeRaw(`INSERT INTO core_edit_notices(source_id,slug,base_text,actor) VALUES ('default',$1,'old body','agent')`, [SLUG]);
-    await engine.executeRaw(`INSERT INTO files(source_id,page_slug,page_id,filename,storage_path,mime_type,size_bytes,content_hash)
-      VALUES ('default',$1,$2,'leaked.png','notes/leaked.png','image/png',10,'fh')`, [SLUG, page.id]);
+    await engine.executeRaw(`INSERT INTO files(source_id,page_slug,page_id,filename,storage_path,mime_type,size_bytes,content_hash,metadata)
+      VALUES ('default',$1,$2,'leaked.png','notes/leaked.png','image/png',10,'fh','{"storage":"local","attached_sha256":"fh"}')`, [SLUG, page.id]);
     const result = await purgePage();
     expect(result.status).toBe('purged');
     expect(result.purge.removed).toMatchObject({ facts: 1, take_proposals: 1, open_loops: 1, core_edit_notices: 1, files: 1, takes: 1, page_versions: 1 });
@@ -106,7 +117,7 @@ describe('page purge', () => {
     expect(existsSync(join(storageDir, 'notes/plan/attachment.txt'))).toBe(false);
   });
 
-  test('a file_upload never takes another source\'s live attachment: different bytes are refused, identical bytes leave the row with its owner', async () => {
+  test('a file_upload never takes another source\'s live attachment: both identical and different bytes are refused, leaving the row with its owner', async () => {
     await engine.executeRaw("INSERT INTO sources (id, name) VALUES ('source-a', 'source-a') ON CONFLICT DO NOTHING");
     const page = '---\ntitle: Plan\ntype: note\n---\n# Plan\n\nBody.\n';
     await importFromContent(engine, 'notes/plan', page, { noEmbed: true, sourceId: 'default' });
@@ -117,7 +128,7 @@ describe('page purge', () => {
     await call('file_upload', { path: upload, page_slug: 'notes/plan' });
     const ctx = { ...context(), sourceId: 'source-a' };
     const uploadAsA = () => withEnv({ GBRAIN_HOME: home }, () => op('file_upload').handler(ctx, { path: upload, page_slug: 'notes/plan' })) as Promise<Record<string, any>>;
-    expect((await uploadAsA()).status).toBe('already_exists');
+    expect(await errorText(uploadAsA())).toStartWith('invalid_params: ');
     writeFileSync(upload, 'source-a bytes');
     expect(await errorText(uploadAsA())).toStartWith('invalid_params: ');
     expect(readFileSync(join(storageDir, 'notes/plan/attachment.txt'), 'utf8')).toBe('default bytes');
@@ -145,7 +156,7 @@ describe('page purge', () => {
     expect(existsSync(join(storageDir, 'notes/plan/attachment.txt'))).toBe(false);
   });
 
-  test('an identical re-upload from a source with no such page leaves the row with its page, so purging that page still removes it', async () => {
+  test('an identical re-upload from a source with no such page is refused and leaves the row with its page, so purging that page still removes it', async () => {
     await engine.executeRaw("INSERT INTO sources (id, name) VALUES ('source-b', 'source-b') ON CONFLICT DO NOTHING");
     await importFromContent(engine, 'notes/plan', '---\ntitle: Plan\ntype: note\n---\n# Plan\n\nBody.\n', { noEmbed: true, sourceId: 'default' });
     const [owner] = await engine.executeRaw<{ id: number }>("SELECT id FROM pages WHERE slug='notes/plan' AND source_id='default'");
@@ -153,27 +164,28 @@ describe('page purge', () => {
     writeFileSync(upload, 'plan bytes');
     await call('file_upload', { path: upload, page_slug: 'notes/plan' });
     const ctx = { ...context(), sourceId: 'source-b' };
-    expect((await withEnv({ GBRAIN_HOME: home }, () => op('file_upload').handler(ctx, { path: upload, page_slug: 'notes/plan' })) as Record<string, any>).status).toBe('already_exists');
+    expect(await errorText(withEnv({ GBRAIN_HOME: home }, () => op('file_upload').handler(ctx, { path: upload, page_slug: 'notes/plan' })))).toStartWith('invalid_params: ');
     expect(await engine.executeRaw('SELECT source_id, page_id FROM files')).toEqual([{ source_id: 'default', page_id: owner!.id }]);
     const result = await purgePage('notes/plan');
     expect([result.status, result.purge.removed.files]).toEqual(['purged', 1]);
     expect(existsSync(join(storageDir, 'notes/plan/attachment.txt'))).toBe(false);
   });
 
-  test('re-uploading identical bytes to a page that took a renamed page\'s slug records the new page, so purging the renamed page keeps the attachment', async () => {
+  test('re-uploading identical bytes to a page that took a renamed page\'s slug is refused, keeping the row and bytes with the renamed page', async () => {
     const page = '---\ntitle: Old\ntype: note\n---\n# Old\n\nBody.\n';
     await importFromContent(engine, 'notes/old', page, { noEmbed: true, sourceId: 'default' });
+    const [original] = await engine.executeRaw<{ id: number }>("SELECT id FROM pages WHERE slug='notes/old' AND source_id='default'");
     const upload = join(storageDir, '..', 'attachment.txt');
     writeFileSync(upload, 'same bytes');
     await call('file_upload', { path: upload, page_slug: 'notes/old' });
     await engine.executeRaw("UPDATE pages SET slug='notes/moved' WHERE slug='notes/old' AND source_id='default'");
     await importFromContent(engine, 'notes/old', page, { noEmbed: true, sourceId: 'default' });
-    const [replacement] = await engine.executeRaw<{ id: number }>("SELECT id FROM pages WHERE slug='notes/old' AND source_id='default'");
-    expect((await call('file_upload', { path: upload, page_slug: 'notes/old' })).status).toBe('already_exists');
-    expect(await engine.executeRaw('SELECT page_id FROM files')).toEqual([{ page_id: replacement!.id }]);
-    expect((await purgePage('notes/moved')).status).toBe('purged');
-    expect(await engine.executeRaw('SELECT page_id FROM files')).toEqual([{ page_id: replacement!.id }]);
+    expect(await errorText(call('file_upload', { path: upload, page_slug: 'notes/old' }))).toStartWith('invalid_params: ');
+    expect(await engine.executeRaw('SELECT page_id FROM files')).toEqual([{ page_id: original!.id }]);
+    expect((await purgePage('notes/old')).purge.removed.files).toBe(0);
     expect(existsSync(join(storageDir, 'notes/old/attachment.txt'))).toBe(true);
+    expect((await purgePage('notes/moved')).purge.removed.files).toBe(1);
+    expect(existsSync(join(storageDir, 'notes/old/attachment.txt'))).toBe(false);
   });
 
   test('purging a page that took a renamed page\'s slug keeps the attachment the renamed page still owns', async () => {

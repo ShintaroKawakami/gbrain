@@ -42,6 +42,8 @@ triggers:
   - "check skill completeness"
   - "run skillify on a skill"
   - "did this skill regress"
+  - "turn this routine into a skill"
+  - "make what I did by hand reusable"
 tools:
   - exec
   - read
@@ -330,10 +332,10 @@ Exit code 2; CI wrappers should treat this as "did not run cleanly", not
 
 ```
 CYCLE 1:
-  Eval → scores + top 10 improvements
+  Eval → scores + concrete improvements (if any)
   IF pass: → done, write tests
   ELSE:
-    Apply top 10 improvements to the actual file
+    Apply verified improvements to the actual file
     Log: which improvements applied, what changed
 
 CYCLE 2:
@@ -644,7 +646,7 @@ Follow the [agent operator protocol](../conventions/agent-operator-protocol.md) 
 - ❌ Writing tests before cross-modal eval (locks in mediocrity)
 - ❌ Using budget models for eval (C student grading A student)
 - ❌ Using a single provider's family for all 3 slots (correlated blind spots)
-- ❌ Skipping eval "because the output looks fine" (your judgment isn't 3 models)
+- ❌ Skipping eval because the output looks fine
 - ❌ Eval without fix cycle (vanity metrics)
 - ❌ Evaluating a high-stakes skill on generic dimensions instead of its eval contract
 - ❌ Code with no SKILL.md (invisible to resolver)

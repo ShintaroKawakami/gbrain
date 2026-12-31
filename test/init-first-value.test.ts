@@ -153,6 +153,19 @@ describe('gbrain init on a new brain: setup migrations and the first-run memory 
   }, 300_000);
 });
 
+describe('gbrain init when a setup migration fails', () => {
+  test('fresh init exits 1 after reporting the failure in JSON and stderr', async () => {
+    const b = box();
+    mkdirSync(join(b.home, '.gbrain', 'migrations', 'pending-host-work.jsonl'), { recursive: true });
+    const r = await init(b, ['--db-only', '--non-interactive', '--json']);
+    const { setup_migrations } = JSON.parse(r.stdout).first_value;
+    expect(setup_migrations.failed).toBe('migration_failed');
+    expect(setup_migrations.pending.length).toBeGreaterThan(0);
+    expect(r.stderr).toContain('one failed (migration_failed)');
+    expect(r.exitCode).toBe(1);
+  }, 300_000);
+});
+
 describe('memoryCheck', () => {
   /** A stand-in CLI: init and remember succeed; recall prints RECALL; FAIL=<verb> makes that verb exit 1. */
   function fakeCli(root: string): string {
@@ -190,3 +203,18 @@ describe('memoryCheck', () => {
     });
   });
 });
+
+test('the printed next step: a first setup with its hooks, and the recorded hooks choice where setup ran before', () => {
+  const b = box();
+  const bin = join(b.root, 'gbrain');
+  writeFileSync(bin, '#!/bin/sh\n');
+  chmodSync(bin, 0o755);
+  mkdirSync(join(b.home, '.gbrain'));
+  writeFileSync(join(b.home, '.gbrain', 'config.json'), '{"engine":"pglite"}');
+  // In its own process: Bun.which reads the PATH a process started with.
+  const line = () => Bun.spawnSync([process.execPath, '--no-env-file', '-e', `console.log((await import(${JSON.stringify(join(import.meta.dir, '../src/commands/init-first-run.ts'))})).harnessRegistrationCommand())`],
+    { cwd: b.home, env: { HOME: b.home, GBRAIN_HOME: b.home, PATH: `${b.root}:/usr/bin:/bin` } }).stdout.toString().trim();
+  expect(line()).toBe(`gbrain setup claude-code --gbrain-bin ${bin}`);
+  writeFileSync(join(b.home, '.gbrain-connection-claude-code-gbrain.json'), JSON.stringify({ harness: 'claude-code', name: 'gbrain', status: 'installed', connection: 'local-stdio', setup_receipt_version: 1, gbrain_home: join(b.home, '.gbrain'), launcher: bin, consent: { wiring_scope: { value: { scope: 'user', hooks: 'none' } } } }));
+  expect(line()).toBe(`gbrain setup claude-code --no-hooks --gbrain-bin ${bin}`);
+}, 60_000);
