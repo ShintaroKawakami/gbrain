@@ -109,8 +109,36 @@ const NUMERIC_DATE_RE = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/;
 const DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(\.\d+)?)?\s*(Z|[+-]\d{2}:?\d{2})?$/i;
 const MONTH_DAY_YEAR_RE = /^(?:[a-z]+,?\s+)?([a-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})$/i;
 const DAY_MONTH_YEAR_RE = /^(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]{3,9})\.?,?\s+(\d{4})$/i;
+// #11601: loose calendar-only forms parsed directly into UTC calendar dates so host timezone and DST spring-forward midnights never shift them.
+const LOOSE_DAY_MONTH_YEAR_RE = /^(?:[a-z]+,?\s+)?(\d{1,2})(?:st|nd|rd|th)?[\s-]+([a-z]{3,9})\.?,?[\s-]+(\d{4})$/i;
+const LOOSE_MONTH_DAY_YEAR_RE = /^(?:[a-z]+,?\s+)?([a-z]{3,9})\.?[\s-]+(\d{1,2})(?:st|nd|rd|th)?,?[\s-]+(\d{4})$/i;
+const LOOSE_YEAR_MONTH_DAY_RE = /^(\d{4})[\s-]+([a-z]{3,9})\.?[\s-]+(\d{1,2})(?:st|nd|rd|th)?$/i;
+const LOOSE_MDY_NUMERIC_RE = /^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/;
+const LOOSE_YEAR_MONTH_RE = /^(\d{4})-(\d{2})$/;
+const LOOSE_MONTH_YEAR_RE = /^([a-z]{3,9})\.?,?\s+(\d{4})$/i;
 /** Chat-export style "1:56 pm on 8 May, 2023": the clock time is dropped and the date parsed. */
 const TIME_ON_PREFIX_RE = /^\d{1,2}:\d{2}\s*(?:am|pm)?\s+on\s+/i;
+
+const DOTTED_DATE_RE = /(?<![\w.])(\d{1,2})\.\s?(\d{1,2})\.\s?(\d{4}|\d{2})(?![\d.])/;
+const DAY_FIRST_DATE_RE = /(?<![\d/-])(1[3-9]|2\d|3[01])([/-])(0?[1-9]|1[0-2])\2(\d{4})(?![\d/-])/;
+
+/**
+ * #13158: the numeric forms most of the world writes, as YYYY-MM-DD in place. A dotted date is day first unless only
+ * month first fits (`06.15.2024`); with slashes or dashes only a first number over 12 is a day, so `05/06/2024` keeps
+ * its month-first reading. Null when a dotted date names no real day.
+ */
+function dayFirstToIso(text: string): string | null {
+  const iso = (year: string, month: string, day: string) => `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
+  if (/(?<!\d)\d{4}-\d{1,2}-\d{1,2}(?!\d)/.test(text)) return text;
+  const dotted = DOTTED_DATE_RE.exec(text);
+  if (dotted) {
+    const [match, a, b, y] = dotted;
+    const year = y.length === 4 ? y : `${+y < 50 ? '20' : '19'}${y}`;
+    const [month, day] = +b > 12 && +a <= 12 ? [a, b] : [b, a];
+    return utcCalendarDate(+year, +month, +day) ? text.replace(match, iso(year, month, day)) : null;
+  }
+  return text.replace(DAY_FIRST_DATE_RE, (_, day: string, __, month: string, year: string) => iso(year, month, day));
+}
 
 /** A UTC calendar date, or null when Y/M/D does not name a real day (2024-02-30). */
 function utcCalendarDate(year: number, month: number, day: number, h = 0, m = 0, sec = 0, ms = 0): Date | null {
@@ -138,6 +166,12 @@ export function isValidTimeZone(timeZone: string): boolean {
 /** The calendar day an instant falls on in `timeZone`, as YYYY-MM-DD. */
 export function dayInZone(instant: Date, timeZone: string): string {
   return new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(instant);
+}
+
+/** The brain's calendar day now: in `brain.timezone`, or UTC when that is unset or no known zone. */
+export async function brainToday(engine: { getConfig(key: string): Promise<string | null> }, now = new Date()): Promise<string> {
+  const zone = (await engine.getConfig('brain.timezone'))?.trim();
+  return dayInZone(now, zone && isValidTimeZone(zone) ? zone : 'UTC');
 }
 
 /**
@@ -176,8 +210,9 @@ function zonedWallTime(wall: Date, timeZone: string): Date {
  * values (`2024-03-15`, `2024/03/15`, `March 5, 2024`, `5 March 2024`) are UTC
  * calendar dates, and a datetime without an offset is read in `timeZone`
  * (the brain's `brain.timezone`; UTC when unset). A calendar-invalid date
- * (`2024-02-30`) is rejected rather than rolled over. Other strings fall back
- * to Date.parse.
+ * (`2024-02-30`) is rejected rather than rolled over. `15.06.2024` and
+ * `15/06/2024` are day first (dayFirstToIso). Other strings fall back to
+ * Date.parse.
  */
 export function parseDateLoose(value: unknown, timeZone?: string): Date | null {
   if (value == null) return null;
@@ -187,8 +222,8 @@ export function parseDateLoose(value: unknown, timeZone?: string): Date | null {
     return zone && (value as Date & { [NAIVE_DATETIME]?: boolean })[NAIVE_DATETIME] ? zonedWallTime(value, zone) : value;
   }
   if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (trimmed === '') return null;
+    const trimmed = dayFirstToIso(value.trim());
+    if (!trimmed) return null;
     const numeric = NUMERIC_DATE_RE.exec(trimmed);
     if (numeric) return utcCalendarDate(+numeric[1], +numeric[2], +numeric[3]);
     const datetime = DATETIME_RE.exec(trimmed);
@@ -203,13 +238,29 @@ export function parseDateLoose(value: unknown, timeZone?: string): Date | null {
       return new Date(wall.getTime() - sign * (zh * 60 + zm) * 60_000);
     }
     const dated = trimmed.replace(TIME_ON_PREFIX_RE, '');
-    const mdy = MONTH_DAY_YEAR_RE.exec(dated);
+    const mdy = MONTH_DAY_YEAR_RE.exec(dated) ?? LOOSE_MONTH_DAY_YEAR_RE.exec(dated);
     if (mdy && MONTHS[mdy[1].toLowerCase()]) return utcCalendarDate(+mdy[3], MONTHS[mdy[1].toLowerCase()], +mdy[2]);
-    const dmy = DAY_MONTH_YEAR_RE.exec(dated);
+    const dmy = DAY_MONTH_YEAR_RE.exec(dated) ?? LOOSE_DAY_MONTH_YEAR_RE.exec(dated);
     if (dmy && MONTHS[dmy[2].toLowerCase()]) return utcCalendarDate(+dmy[3], MONTHS[dmy[2].toLowerCase()], +dmy[1]);
+    const ymdWord = LOOSE_YEAR_MONTH_DAY_RE.exec(dated);
+    if (ymdWord && MONTHS[ymdWord[2].toLowerCase()]) return utcCalendarDate(+ymdWord[1], MONTHS[ymdWord[2].toLowerCase()], +ymdWord[3]);
+    const mdyNum = LOOSE_MDY_NUMERIC_RE.exec(dated);
+    if (mdyNum) return utcCalendarDate(+mdyNum[3], +mdyNum[1], +mdyNum[2]);
+    const ym = LOOSE_YEAR_MONTH_RE.exec(dated);
+    if (ym) return utcCalendarDate(+ym[1], +ym[2], 1);
+    const my = LOOSE_MONTH_YEAR_RE.exec(dated);
+    if (my && MONTHS[my[1].toLowerCase()]) return utcCalendarDate(+my[2], MONTHS[my[1].toLowerCase()], 1);
     const ms = Date.parse(trimmed);
     if (!Number.isFinite(ms)) return null;
-    return new Date(ms);
+    const parsed = new Date(ms);
+    // Fallback for any other calendar-only string without time/zone: keep local calendar day (including DST spring-forward 01:00 midnights).
+    if (!/:|\b(?:am|pm|gmt|utc)\b|[+-]\d{2}:?\d{2}\s*$/i.test(trimmed)
+      && !(/\s[a-z]{2,5}\s*$/i.test(trimmed) && !/\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s*$/i.test(trimmed))
+      && !/^\d{4}$/.test(trimmed)
+      && parsed.getMinutes() === 0 && parsed.getSeconds() === 0 && parsed.getMilliseconds() === 0 && parsed.getHours() <= 1) {
+      return utcCalendarDate(parsed.getFullYear(), parsed.getMonth() + 1, parsed.getDate());
+    }
+    return parsed;
   }
   if (typeof value === 'number') {
     // Plausibility: numbers are usually ms since epoch but YAML can yield
@@ -237,7 +288,7 @@ function validateInRange(d: Date | null): Date | null {
 function validateExplicit(value: unknown, timeZone?: string): Date | null {
   const d = parseDateLoose(value, timeZone);
   const structured = value instanceof Date || (typeof value === 'string'
-    && [NUMERIC_DATE_RE, DATETIME_RE, MONTH_DAY_YEAR_RE, DAY_MONTH_YEAR_RE].some(re => re.test(value.trim().replace(TIME_ON_PREFIX_RE, ''))));
+    && [NUMERIC_DATE_RE, DATETIME_RE, MONTH_DAY_YEAR_RE, DAY_MONTH_YEAR_RE].some(re => re.test((dayFirstToIso(value.trim()) ?? '').replace(TIME_ON_PREFIX_RE, ''))));
   if (!structured) return validateInRange(d);
   if (d === null) return null;
   const ms = d.getTime();

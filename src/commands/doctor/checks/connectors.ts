@@ -6,6 +6,8 @@
  *   - sync stalled: `auto_sync` on but `last_sync_at` older than
  *     `connectors.doctor_stale_hours` (default 72 — NOT the dispatch floor, so
  *     a manual sync a few hours ago never nags)
+ *   - list failed: the last sync could not read the whole conversation list
+ *     (it still stamps `last_sync_at`, so staleness never shows it)
  *   - drift: the latest connector receipt reports skipped conversations
  *   - archive incomplete (#6387): the source's failed ledger holds
  *     conversations not archived yet; sync retries them on its own, and a
@@ -20,7 +22,7 @@ import type { BrainEngine } from '../../../core/engine.ts';
 import type { Check } from '../../doctor.ts';
 import type { Action } from '../../../core/agent-output.ts';
 import { doctorVerify } from '../check-fix.ts';
-import { fullSyncArgv, readFailedLedger } from '../../../core/connectors/failed-ledger.ts';
+import { fullSyncArgv, readFailedLedger, toolResultsNote } from '../../../core/connectors/failed-ledger.ts';
 import { getConnectorProvider } from '../../../core/connectors/registry.ts';
 import { connectorProviderNames } from '../../../core/connectors/registry.ts';
 import { loadCredential } from '../../../core/connectors/credentials.ts';
@@ -30,6 +32,7 @@ import {
   doctorStaleHoursKey,
   DEFAULT_DOCTOR_STALE_HOURS,
   isTruthy,
+  listErrorKey,
   readConnectorState,
   sourceIdKey,
 } from '../../../core/connectors/config-keys.ts';
@@ -56,10 +59,12 @@ export async function connectorsHealthCheck(engine: BrainEngine): Promise<Check>
 
     const failed = Object.values(await readFailedLedger(engine, provider, sourceId));
     if (failed.length > 0) {
+      const toolResults = toolResultsNote(failed);
       const needsFull = getConnectorProvider(provider)?.routesByOrg ? failed.filter((e) => !e.orgId).length : 0;
       problems.push(
         `${provider}: ${failed.length} unresolved conversation(s) — archive incomplete; sync retries them automatically ` +
           `(\`gbrain connectors status ${provider} --json\` lists them)` +
+          (toolResults ? `; ${toolResults}` : '') +
           (needsFull ? `; ${needsFull} need one full re-sync: ask the user, then run \`${fullSyncArgv(provider, sourceId).join(' ')}\`` : ''),
       );
       if (needsFull && !fix) {
@@ -82,6 +87,14 @@ export async function connectorsHealthCheck(engine: BrainEngine): Promise<Check>
     if (authErrorAt && cred.savedAt && authErrorAt > cred.savedAt) {
       problems.push(`${provider}: re-auth needed — run \`gbrain connectors auth ${provider}\``);
       continue; // a dead credential subsumes staleness
+    }
+
+    const listError = await engine.getConfig(listErrorKey(provider, sourceId));
+    if (listError) {
+      problems.push(
+        `${provider}: the last sync could not read the whole conversation list (${listError}), so conversations past that point are not archived; ` +
+          `re-run \`gbrain connectors sync ${provider}\`, or use the official export if it persists`,
+      );
     }
 
     if (isTruthy(await engine.getConfig(autoSyncKey(provider)))) {

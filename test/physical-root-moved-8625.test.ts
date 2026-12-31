@@ -2,14 +2,15 @@
  * #8625: a managed checkout moved to a new path. Before, the `add` and `set-path` dry runs said OK while the real
  * runs refused with a generic identity error (`add`) or `source_checkout_missing` (`set-path`), and neither named the
  * exit that already works. Now both refuse with detail `physical_root_moved`, naming the recorded path, the worktree
- * and the exact commands (symlink then `set-path` for a bound worktree; move back then `add` for one whose source was
- * removed; restore or deactivate when the folder is not the same directory any more). Nothing changes ownership:
+ * and the exact commands (one `set-path` with the new place for a bound worktree; move back then `add` for one whose source was
+ * removed; restore or deactivate when the folder is not the same directory any more). A `set-path` that names the new
+ * place itself moves the records of the whole worktree. Nothing changes the owner:
  * the existing verbs still verify everything, and a remote caller sees no path.
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Action } from '../src/core/agent-output.ts';
@@ -20,8 +21,14 @@ import { registerLocalWriter } from '../src/core/persistence/identity.ts';
 import { PHYSICAL_ROOT_MARKER, physicalRootReservationPath } from '../src/core/persistence/physical-root-record.ts';
 import { runManagedSourceLifecycle } from '../src/core/persistence/source-lifecycle.ts';
 import { runPersistenceAdministration } from '../src/core/persistence/administration.ts';
+import { writerAdminState } from '../src/core/persistence/admin-intent.ts';
+import { addSource } from '../src/core/sources-ops.ts';
+import { managedBrain } from './helpers/managed-brain.ts';
+import { makeGitFixture } from './helpers/git-fixture.ts';
 import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
 import { runSetPath } from '../src/commands/sources-set-path.ts';
+import { executeSourceLifecycle } from '../src/commands/sources-lifecycle.ts';
+import { parseSourceLifecycleArgs } from '../src/commands/sources-lifecycle-args.ts';
 import { dispatchToolCall } from '../src/mcp/dispatch.ts';
 import { isolatedPersistencePostgres } from './helpers/persistence-postgres.ts';
 import { withEnv } from './helpers/with-env.ts';
@@ -104,6 +111,129 @@ for (const kind of testBackends()) describe(`#8625 a moved managed checkout name
     expect(error!.detail).toBeUndefined();
   };
 
+  test('a re-clone at a removed managed source refuses add and preview; both supported exits work', () => managedBrain(async ({ engine, root }) => {
+    const base = realpathSync(join(root, '..')), origin = join(base, 'origin'), path = join(base, 'checkout'), other = join(base, 'other');
+    mkdirSync(origin);
+    const repo = await makeGitFixture(origin);
+    writeFileSync(join(origin, 'note.md'), '# Example\n');
+    repo.commitAll('example');
+    const clone = (target: string) => git(base, 'clone', '-q', origin, target);
+    clone(path);
+    await addSource(engine, { id: 'src-a', localPath: path });
+    const old = (await getWorktreeBinding(engine, 'src-a'))!;
+    await runManagedSourceLifecycle(engine, { operation: 'remove', sourceId: 'src-a', confirmDestructive: true });
+    rmSync(path, { recursive: true });
+    clone(path);
+    const reservation = readFileSync(physicalRootReservationPath(path), 'utf8');
+    const addAt = (folder: string, ...flags: string[]) => executeSourceLifecycle(engine, parseSourceLifecycleArgs(['add', 'src-b', '--path', folder, ...flags]));
+    for (const flags of [['--dry-run'], []]) {
+      const error = await refusal(addAt(path, ...flags));
+      expect(error).toMatchObject({ code: 'recovery_required', detail: 'unbound_recreated_root', docs: 'docs/guides/write-refusals.md#unbound-recreated-root' });
+      expect(error!.message).toContain(path);
+      expect(error!.message).toMatch(/unbound worktree.*removed source.*this brain/i);
+      expect(error!.message).toMatch(/stamp.*missing/i);
+      expect(error!.message).toContain('--confirm-relocated-root');
+      expect(error!.message).not.toMatch(/source ''|another owner/);
+      expect(error!.suggestion).toContain('gbrain sources add src-b --path <new-path>');
+      expect(error!.suggestion).toContain('gbrain sources writer deactivate --dry-run');
+      expect(error!.suggestion).toContain('gbrain sources writer claim src-b');
+      expect(error!.suggestion).toContain('gbrain sources writer activate --confirm-quiesced');
+      expect(error!.suggestion).toMatch(/never remove.*ownership markers/i);
+    }
+    expect(await getWorktreeBinding(engine, 'src-b')).toBeNull();
+    expect(existsSync(join(path, PHYSICAL_ROOT_MARKER))).toBe(false);
+    expect(readFileSync(physicalRootReservationPath(path), 'utf8')).toBe(reservation);
+    clone(other);
+    expect(await addAt(other)).toMatchObject({ state: 'committed' });
+    expect((await getWorktreeBinding(engine, 'src-b'))?.local_path).toBe(other);
+    const preview = await runPersistenceAdministration(engine, 'writer_deactivate', { dry_run: true });
+    expect(preview).toMatchObject({ blockers: [], apply_command: expect.stringContaining('writer deactivate') });
+    const apply = async (action: 'writer_deactivate' | 'writer_claim' | 'writer_activate', params = {}) =>
+      runPersistenceAdministration(engine, action, { ...params, admin_intent: action, expected_state: await writerAdminState(engine) });
+    expect(await apply('writer_deactivate')).toMatchObject({ mode: 'classic', deactivated: true });
+    await addSource(engine, { id: 'src-a', localPath: path });
+    for (const [source_id, folder] of [['default', root], ['src-b', other], ['src-a', path]]) {
+      expect(await apply('writer_claim', { source_id, path: folder })).toMatchObject({ claimed: true });
+    }
+    expect(await apply('writer_activate', { confirm_quiesced: true })).toMatchObject({ enabled: true });
+    const current = await getWorktreeBinding(engine, 'src-a');
+    expect(current?.local_path).toBe(path);
+    expect(current?.worktree_id).not.toBe(old.worktree_id);
+    expect(git(path, 'rev-parse', 'HEAD')).toBe(git(origin, 'rev-parse', 'HEAD'));
+  }, { databaseUrl: kind === 'postgres' ? process.env.DATABASE_URL : undefined }), 120_000);
+
+  test('a re-clone at a removed managed Git subdirectory source refuses add and preview with unbound_recreated_root while a nested Git repo stays generic', () => managedBrain(async ({ engine, root }) => {
+    const base = realpathSync(join(root, '..')), origin = join(base, 'origin-sub'), checkout = join(base, 'checkout-sub'), sub = join(checkout, 'notes');
+    mkdirSync(join(origin, 'notes'), { recursive: true });
+    const repo = await makeGitFixture(origin);
+    writeFileSync(join(origin, 'notes', 'example.md'), '# Subdir Example\n');
+    repo.commitAll('subdir example');
+    const clone = (target: string) => git(base, 'clone', '-q', origin, target);
+    clone(checkout);
+    await addSource(engine, { id: 'src-sub', localPath: sub });
+    await runManagedSourceLifecycle(engine, { operation: 'remove', sourceId: 'src-sub', confirmDestructive: true });
+    rmSync(checkout, { recursive: true });
+    clone(checkout);
+    const addAt = (folder: string, ...flags: string[]) => executeSourceLifecycle(engine, parseSourceLifecycleArgs(['add', 'src-sub', '--path', folder, ...flags]));
+    for (const flags of [['--dry-run'], []]) {
+      const error = await refusal(addAt(sub, ...flags));
+      expect(error).toMatchObject({ code: 'recovery_required', detail: 'unbound_recreated_root', docs: 'docs/guides/write-refusals.md#unbound-recreated-root' });
+      expect(error!.message).toContain(checkout);
+      expect(error!.suggestion).toContain('gbrain sources add src-sub --path <new-path>');
+      expect(error!.suggestion).toContain(sub);
+    }
+    const nested = join(checkout, 'nested-repo');
+    mkdirSync(nested, { recursive: true });
+    const nestedRepo = await makeGitFixture(nested);
+    writeFileSync(join(nested, 'nested.md'), '# Nested\n');
+    nestedRepo.commitAll('nested');
+    for (const flags of [['--dry-run'], []]) expectGeneric(await refusal(addAt(nested, ...flags)));
+  }, { databaseUrl: kind === 'postgres' ? process.env.DATABASE_URL : undefined }), 120_000);
+
+  test('unbound root guidance excludes overlaps, automatic claims, foreign or unreadable records and classic mode', () => fixture({ git: false }, async f => {
+    const id = `${f.source}-b`, stamp = join(f.root, PHYSICAL_ROOT_MARKER), record = physicalRootReservationPath(f.root);
+    const originalStamp = JSON.parse(readFileSync(stamp, 'utf8'));
+    await remove(f.source);
+    rmSync(f.root, { recursive: true });
+    const child = join(f.root, 'child');
+    mkdirSync(child, { recursive: true });
+    const original = readFileSync(record, 'utf8');
+    const generic = async (path: string) => {
+      for (const dryRun of [true, false]) expectGeneric(await refusal(add(id, path, dryRun)));
+    };
+    await generic(child);
+    await generic(join(f.root, '..'));
+    for (const dryRun of [true, false]) {
+      const error = await refusal(runManagedSourceLifecycle(engine, { operation: 'add', sourceId: id, path: f.root, automaticClaim: true, dryRun }));
+      expectGeneric(error);
+      for (const secret of [f.root, f.worktreeId]) expect(`${error!.message} ${error!.suggestion}`).not.toContain(secret);
+    }
+    writeFileSync(stamp, JSON.stringify({ ...originalStamp, brainId: randomUUID() }), { mode: 0o600 });
+    await generic(f.root);
+    unlinkSync(stamp);
+    symlinkSync('missing-target', stamp);
+    await generic(f.root);
+    unlinkSync(stamp);
+    const parentStamp = join(f.root, '..', PHYSICAL_ROOT_MARKER);
+    writeFileSync(parentStamp, JSON.stringify({ ...originalStamp, root: join(f.root, '..'), brainId: randomUUID() }), { mode: 0o600 });
+    await generic(f.root);
+    unlinkSync(parentStamp);
+    for (const fields of [{ hostId: randomUUID() }, { brainId: randomUUID() }, { worktreeId: randomUUID() }, { root: child }, { coordinationPath: join(f.base, 'wrong.lock') }]) {
+      writeFileSync(record, JSON.stringify({ ...JSON.parse(original), ...fields }));
+      await generic(f.root);
+    }
+    writeFileSync(record, original);
+    chmodSync(record, 0o644);
+    for (const dryRun of [true, false]) expect(await refusal(add(id, f.root, dryRun))).toMatchObject({ detail: 'ownership_record_not_private' });
+    chmodSync(record, 0o600);
+    await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
+    await generic(f.root);
+    await engine.executeRaw('UPDATE persistence_brain SET enabled=true WHERE singleton=1');
+    rmSync(f.root, { recursive: true });
+    symlinkSync('..', f.root);
+    await generic(f.root);
+  }), 120_000);
+
   test('pin: remove then add at the same root keeps the worktree id, advances its topology and keeps Git history', () => fixture({}, async f => {
     const head = git(f.root, 'rev-parse', 'HEAD'), before = await generation(f.worktreeId);
     await remove(f.source);
@@ -135,9 +265,9 @@ for (const kind of testBackends()) describe(`#8625 a moved managed checkout name
     await runFix(real!.fix);
     expect((await getWorktreeBinding(engine, next))!.worktree_id).toBe(f.worktreeId);
     await runManagedSourceLifecycle(engine, { operation: 'add', sourceId: next, path: f.root, dryRun: true });
-    // Moving it to the new place again names the bound (symlink) exit, which keeps it too.
+    // Moving it to the new place again names the one command for a bound worktree, which keeps it too.
     renameSync(f.root, moved);
-    const bound = await refusal(setPath(next, moved, true));
+    const bound = await refusal(add(`${next}-b`, moved, true));
     expectMoved(bound, f.root, f.worktreeId);
     await runFix(bound!.fix);
     expect(existsSync(f.root)).toBe(false);
@@ -146,15 +276,15 @@ for (const kind of testBackends()) describe(`#8625 a moved managed checkout name
     if (head) expect(git(moved, 'rev-parse', 'HEAD')).toBe(head);
   }), 120_000);
 
-  test('bound source, folder moved: set-path and its dry run refuse physical_root_moved; the symlink exit keeps the worktree', () => fixture({}, async f => {
+  test('bound source, folder moved: an add of the new place names set-path, its dry run writes nothing, and the one command keeps the worktree', () => fixture({}, async f => {
     const moved = join(f.base, 'renamed');
     renameSync(f.root, moved);
     const reservationBytes = readFileSync(physicalRootReservationPath(f.root), 'utf8'), before = await state();
-    const preview = await refusal(setPath(f.source, moved, true));
-    expectMoved(preview, f.root, f.worktreeId);
-    expect(preview!.suggestion).toContain(`ln -s '${moved}' '${f.root}'`);
-    const real = await refusal(setPath(f.source, moved));
+    const real = await refusal(add(`${f.source}-b`, moved, true));
     expectMoved(real, f.root, f.worktreeId);
+    expect(real!.fix!.argv).toEqual(['gbrain', 'sources', 'set-path', f.source, moved]);
+    expect(real!.fix!.then).toBeUndefined();
+    expect(await setPath(f.source, moved, true)).toMatchObject({ dry_run: true, local_path: moved, previous_worktree_path: f.root });
     expect(readFileSync(physicalRootReservationPath(f.root), 'utf8')).toBe(reservationBytes);
     expect(await state()).toEqual(before);
     await runFix(real!.fix);
@@ -179,10 +309,10 @@ for (const kind of testBackends()) describe(`#8625 a moved managed checkout name
     if (!bound) await remove(f.source);
     const from = join(f.base, 'parent-old'), to = join(f.base, 'parent-new'), moved = join(to, 'root'), sourceId = bound ? f.source : `${f.source}-b`;
     renameSync(from, to);
-    const error = await refusal(bound ? setPath(sourceId, moved, true) : add(sourceId, moved, true));
+    const error = await refusal(add(bound ? `${f.source}-b` : sourceId, moved, true));
     expectMoved(error, f.root, f.worktreeId);
     expect(error!.message).toContain(`'${from}'`);
-    expect(error!.fix!.argv).toEqual(bound ? ['ln', '-s', to, from] : ['mv', to, from]);
+    expect(error!.fix!.argv).toEqual(bound ? ['gbrain', 'sources', 'set-path', sourceId, moved] : ['mv', to, from]);
     await runFix(error!.fix);
     expect(await getWorktreeBinding(engine, sourceId)).toMatchObject({ worktree_id: f.worktreeId, local_path: bound ? moved : f.root });
     expect(existsSync(from)).toBe(!bound);
@@ -193,10 +323,10 @@ for (const kind of testBackends()) describe(`#8625 a moved managed checkout name
     const from = join(f.base, 'left', 'group'), to = join(f.base, 'right', 'group'), moved = join(to, 'root'), sourceId = bound ? f.source : `${f.source}-b`;
     mkdirSync(join(f.base, 'right'));
     renameSync(from, to);
-    const error = await refusal(bound ? setPath(sourceId, moved, true) : add(sourceId, moved, true));
+    const error = await refusal(add(bound ? `${f.source}-b` : sourceId, moved, true));
     expectMoved(error, f.root, f.worktreeId);
     expect(error!.message).toContain(`'${from}'`);
-    expect(error!.fix!.argv).toEqual(bound ? ['ln', '-s', to, from] : ['mv', to, from]);
+    expect(error!.fix!.argv).toEqual(bound ? ['gbrain', 'sources', 'set-path', sourceId, moved] : ['mv', to, from]);
     await runFix(error!.fix);
     expect(await getWorktreeBinding(engine, sourceId)).toMatchObject({ worktree_id: f.worktreeId, local_path: bound ? moved : f.root });
     expect(existsSync(join(f.base, 'right'))).toBe(true);
@@ -217,11 +347,12 @@ for (const kind of testBackends()) describe(`#8625 a moved managed checkout name
     }
   }), 120_000);
 
-  test('a worktree with two sources names a set-path for each, and both land at the new path', () => fixture({ members: ['notes', 'people'] }, async f => {
+  test('a worktree with two sources names one set-path, and both land at the new path', () => fixture({ members: ['notes', 'people'] }, async f => {
     const moved = join(f.base, 'renamed');
     renameSync(f.root, moved);
-    const error = await refusal(setPath(f.source, join(moved, 'notes')));
+    const error = await refusal(setPath(f.source, moved));
     expectMoved(error, f.root, f.worktreeId);
+    expect(error!.fix!.argv).toEqual(['gbrain', 'sources', 'set-path', f.source, join(moved, 'notes')]);
     for (const id of f.members) expect(error!.message).toContain(id);
     await runFix(error!.fix);
     const paths = await engine.executeRaw<{ id: string; local_path: string }>('SELECT id,local_path FROM sources WHERE id=ANY($1::text[]) ORDER BY id', [f.members]);

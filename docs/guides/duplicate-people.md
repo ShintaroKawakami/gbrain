@@ -70,7 +70,7 @@ hide speakers and make a group chat look one-to-one, so a part is never used.
 
 ## Web search (Exa)
 
-Web search is off unless you set `EXA_API_KEY` and turn it on with `gbrain config set dedupe.exa on`. When it is
+Web search is off unless you set `EXA_API_KEY`, or save an Exa key with `gbrain creds set exa`, and turn it on with `gbrain config set dedupe.exa on`. When it is
 on, for pairs that would otherwise wait, Exa (a paid web search service) receives each page's name and one work clue.
 The usual company or job title comes first. If both are missing, GBrain checks the frontmatter fields
 `current_company`, `org`, `affiliation`, `works_at` and `headline` in that order. Next it tries `domain` and `website`,
@@ -142,7 +142,8 @@ repository, in the database otherwise) with `decided_by: dedupe:auto:<class>`. E
 plan you previewed never writes over a reject, an `--off` or a page edit that landed after it. So:
 
 - `gbrain dedupe reject <identity id or collapse id>` takes back one link or collapse and marks the pair as different
-  people for good, even after a page is renamed or moved; the reject is recorded as a correction of the class;
+  people for good, even after a page is renamed or moved; the reject is recorded as a correction of the class. A new
+  page that takes the old name is judged on its own;
 - `gbrain dedupe undo <decision or collapse id>` takes back one without a verdict (the next `--apply` can do it again);
 - `gbrain dedupe auto --off <class>` stops a class and takes back everything it did; `--on <class>` starts it again;
 - `gbrain doctor` prints the last 24 hours of automatic links and collapses by class, with the reject commands

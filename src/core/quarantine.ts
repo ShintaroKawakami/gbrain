@@ -3,8 +3,9 @@
  * content-quality gate writes (issue #1699).
  *
  * Why two markers, not one (Q1=A confidence split):
- *   - `quarantine` HIDES. Set ONLY for high-confidence junk (Cloudflare /
- *     CAPTCHA interstitial patterns + operator literals). The page lands
+ *   - `quarantine` HIDES. Set for the operator's own literals, and for the
+ *     built-in Cloudflare / CAPTCHA / error-page patterns when he chose them
+ *     (`runsJunkPatterns`). The page lands
  *     (reviewable via get_page / quarantine list) but writes zero chunks
  *     and is excluded from search via `QUARANTINE_FILTER_FRAGMENT`.
  *   - `content_flag` WARNS, does NOT hide. Set for the fuzzy markup-ratio
@@ -38,6 +39,8 @@ import type { Notice } from './agent-output.ts';
 // quarantine marker (HIDES)
 // ---------------------------------------------------------------------------
 
+import { factDerivationInputGuardSql, factProvenanceSlugSql, factRenamedOriginPageArmsSql, PAGES_READABLE_SQL } from './facts/provenance-slug-sql.ts';
+
 /** Frontmatter key for the HIDE marker. Stable contract. */
 export const QUARANTINE_KEY = 'quarantine';
 
@@ -56,10 +59,15 @@ export function quarantineFilterFragment(pageAlias: string): string {
  *  and for any future stale/orphan-chunk query that needs it. */
 export const QUARANTINE_FILTER_FRAGMENT = quarantineFilterFragment('p');
 
-/** Fact-row twin: excludes facts whose source page (same source, `source_markdown_slug`) is quarantined. */
+/** Excludes facts whose same-source holding, provenance, or derivation-input page is quarantined, even if soft-deleted. */
 export function quarantinedProvenanceFilterFragment(factAlias: string): string {
-  return `NOT EXISTS (SELECT 1 FROM pages qp WHERE qp.source_id = ${factAlias}.source_id `
-    + `AND qp.slug = ${factAlias}.source_markdown_slug AND NOT ${quarantineFilterFragment('qp')})`;
+  const prov = factProvenanceSlugSql(factAlias);
+  const cond = `qp.frontmatter ? '${QUARANTINE_KEY}'`;
+  const renamed = factRenamedOriginPageArmsSql(factAlias, 'qp', cond, 'qrn');
+  return `(${PAGES_READABLE_SQL} AND (${factAlias}.source_markdown_slug IS NULL OR NOT EXISTS (SELECT 1 FROM pages qp WHERE qp.source_id = ${factAlias}.source_id AND qp.slug = ${factAlias}.source_markdown_slug AND (${cond})))`
+    + ` AND (${prov} IS NULL OR NOT EXISTS (SELECT 1 FROM pages qp WHERE qp.source_id = ${factAlias}.source_id AND qp.slug = ${prov} AND (${cond})))`
+    + ` AND NOT EXISTS (${renamed.join(' UNION ALL ')})`
+    + ` AND ${factDerivationInputGuardSql(factAlias, 'qdi_any', 'qdi', 'qp', cond)})`;
 }
 
 export interface QuarantineMarker {

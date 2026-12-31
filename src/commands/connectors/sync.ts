@@ -16,7 +16,7 @@ import type { CliDispatchContext } from '../../cli/command-table.ts';
 import { setCliExitVerdict } from '../../core/cli-force-exit.ts';
 import { createProgress } from '../../core/progress.ts';
 import { getCliOptions, cliOptsToProgressOptions } from '../../core/cli-options.ts';
-import { runConnectorSync } from '../../core/connectors/sync.ts';
+import { isFailedConnectorSync, runConnectorSync } from '../../core/connectors/sync.ts';
 import type { ConnectorSyncResult } from '../../core/connectors/sync.ts';
 import { connectorProviderNames, isConnectorProviderName } from '../../core/connectors/registry.ts';
 import { loadCredential } from '../../core/connectors/credentials.ts';
@@ -153,7 +153,8 @@ export async function runConnectorSyncCmd(engine: BrainEngine, args: string[], d
       });
       results.push(r);
       reporter.finish();
-      if (!flags.json) printResult(r);
+      if (isFailedConnectorSync(r)) setCliExitVerdict(1);
+      if (!flags.json) printResult(r, sourceId);
     } catch (e) {
       reporter.finish();
       console.error(`connector sync ${p} failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -189,7 +190,7 @@ async function submitBackground(
   return true;
 }
 
-function printResult(r: ConnectorSyncResult): void {
+function printResult(r: ConnectorSyncResult, sourceId: string): void {
   const i = r.ingest;
   console.log(
     `${r.provider}: ${r.status}` +
@@ -198,5 +199,6 @@ function printResult(r: ConnectorSyncResult): void {
       (r.watermarkAdvancedTo ? `  watermark→${r.watermarkAdvancedTo}` : '') +
       (r.embedKickoff !== 'none' && r.embedKickoff !== 'below_threshold' ? `  embed:${r.embedKickoff}` : ''),
   );
+  if (i?.purged) console.log(`  ${i.purged} conversation(s) left out, because a page of theirs was purged (gbrain pages purges list --source ${sourceId}). To let one back in: gbrain pages unpurge <slug> --source ${sourceId}, then gbrain connectors sync ${r.provider} --source ${sourceId} --full`);
   if (r.hint) console.log(`  ${r.hint.split('\n')[0]}`);
 }

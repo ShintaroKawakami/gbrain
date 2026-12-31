@@ -22,7 +22,7 @@
  *               outer try / inner .catch
  *                         │
  *                         ▼
- *                  scrubPii(query)
+ *          scrubPii(query), only when eval.scrub_pii is true
  *                         │
  *                         ▼
  *             buildEvalCandidateInput(...)
@@ -35,6 +35,7 @@
  */
 
 import type { BrainEngine } from './engine.ts';
+import { isReadOnlyEngine } from './read-only-state.ts';
 import type {
   EvalCandidateInput,
   EvalCaptureFailureReason,
@@ -44,6 +45,8 @@ import type {
 import type { GBrainConfig } from './config.ts';
 import { scrubPii } from './eval-capture-scrub.ts';
 import { deferUntilResponse, registerBackgroundWorkDrainer } from './background-work.ts';
+import { isLibraryTaintedText } from './libraries/taint.ts';
+import { anyLibraryKnown } from './engine-sql/libraries.ts';
 
 // HybridSearchMeta is canonical in src/core/types.ts and exported via the
 // public `gbrain/types` subpath. Surfaced from hybridSearch via the
@@ -54,7 +57,7 @@ export type { HybridSearchMeta };
 export interface CaptureContext {
   /** 'query' or 'search'; captured only for these two ops. */
   tool_name: 'query' | 'search';
-  /** Pre-scrub query text. scrubPii runs INSIDE buildEvalCandidateInput when scrub_pii !== false. */
+  /** The query as asked. buildEvalCandidateInput keeps it unless the owner set eval.scrub_pii. */
   query: string;
   /** Result set from the op handler. */
   results: SearchResult[];
@@ -62,6 +65,8 @@ export interface CaptureContext {
   meta: HybridSearchMeta;
   /** How long the underlying op took, in milliseconds. */
   latency_ms: number;
+  /** Set when attached reference-library evidence was emitted (never captured into personal eval rows). */
+  libraryEvidencePresent?: boolean;
   /** OperationContext.remote — true for MCP callers, false for local CLI. */
   remote: boolean;
   /** The raw `expand` param the caller passed (query-only): null when unset (the mode decided) and for search. What ran is `meta.expansion_applied`. */
@@ -77,7 +82,7 @@ export interface CaptureContext {
 /**
  * Build the insert row for `eval_candidates` from a capture context.
  *
- * Runs the PII scrubber on `query` unless `scrub_pii === false`. Pure
+ * Keeps `query` as asked unless `scrub_pii === true`. Pure
  * function: throws only if the scrubber throws (caller wraps in try/catch).
  *
  * Exported for testing and for CLI backfill paths; the hot-path caller is
@@ -87,8 +92,7 @@ export function buildEvalCandidateInput(
   ctx: CaptureContext,
   opts: { scrub_pii?: boolean } = {},
 ): EvalCandidateInput {
-  const shouldScrub = opts.scrub_pii !== false;
-  const query = shouldScrub ? scrubPii(ctx.query) : ctx.query;
+  const query = opts.scrub_pii === true ? scrubPii(ctx.query) : ctx.query;
 
   // Deduplicate + preserve order for slug + source_id extraction.
   // Both arrays are small (hybridSearch clamps at 100 results) so the
@@ -159,6 +163,8 @@ export async function captureEvalCandidate(
   ctx: CaptureContext,
   opts: { scrub_pii?: boolean } = {},
 ): Promise<void> {
+  if (isReadOnlyEngine(engine)) return;
+  if (ctx.libraryEvidencePresent || isLibraryTaintedText(ctx.query)) return;
   // v0.42.20.0 — track the fire-and-forget promise so the background-work
   // registry can drain it before CLI disconnect. Callers still `void` this; the
   // returned promise is back-compat for any awaiter. The async DB write
@@ -178,6 +184,8 @@ async function doCaptureEvalCandidate(
   opts: { scrub_pii?: boolean } = {},
 ): Promise<void> {
   try {
+    // Follow-up questions repeat what an excerpt said, and most connections send no session id to tell them apart by.
+    if (await anyLibraryKnown(engine)) return;
     const input = buildEvalCandidateInput(ctx, opts);
     await engine.logEvalCandidate(input);
   } catch (err) {
@@ -243,7 +251,7 @@ registerBackgroundWorkDrainer({
  *
  * The default flipped in v0.25.0 from "on for everyone" to "off unless you
  * opt in." Capturing every query a real user runs without their consent is
- * a footgun even with PII scrubbing; tying capture to CONTRIBUTOR_MODE makes
+ * a footgun; tying capture to CONTRIBUTOR_MODE makes
  * the developer-skill nature of the feature explicit. Production users get
  * a quiet brain; contributors get the BrainBench-Real replay loop with one
  * shell rc line. See docs/eval-bench.md and CONTRIBUTING.md.
@@ -257,14 +265,7 @@ export function isEvalCaptureEnabled(config: GBrainConfig | null | undefined): b
   return process.env.GBRAIN_CONTRIBUTOR_MODE === '1';
 }
 
-/**
- * PII scrubbing enabled? Defaults to true; explicit `false` opts out.
- *
- * Independent of `isEvalCaptureEnabled` — scrubbing only matters when capture
- * is actually running, but the gate stays separate so CONTRIBUTOR_MODE
- * doesn't accidentally turn off scrubbing on a brain that happens to also
- * have explicit `capture: true`.
- */
+/** Does the owner want captured queries scrubbed? Off unless `eval.scrub_pii` is true, so a captured query replays as it was asked. */
 export function isEvalScrubEnabled(config: GBrainConfig | null | undefined): boolean {
-  return config?.eval?.scrub_pii !== false;
+  return config?.eval?.scrub_pii === true;
 }

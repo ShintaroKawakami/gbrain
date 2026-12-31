@@ -2,7 +2,7 @@
  * Lazy brain bridge for G2 (personal skill follow) and G6 (team skill share).
  *
  * Nothing in this module runs until a skill-loop command actually needs the
- * brain (personal-source, follow-dir, share, check --target shared, or
+ * brain (personal-source, follow-dir, share, or
  * post-activate/undo/retire auto-publish when skills.follow.enabled is on).
  * Supports three transports transparently:
  *   1. Thin client (remote_mcp): calls existing MCP tools via callRemoteTool.
@@ -19,7 +19,6 @@ import { noBrainError } from '../core/engine-connect.ts';
 import { callRemoteTool, RemoteMcpError, unpackToolResult } from '../core/mcp-client.ts';
 import { opError, OperationError, type Operation, type OperationContext } from '../core/ops/contract.ts';
 import { rethrowCapabilityRefusal } from '../core/engine-capability-refusal.ts';
-import { knownNamesOperations, type KnownPerson } from '../core/ops/known-names.ts';
 import { skillsCatalogOperations } from '../core/ops/skills-catalog.ts';
 import { brainMembershipOperations } from '../core/ops/brain-membership.ts';
 import { sourcesOperations } from '../core/ops/sources.ts';
@@ -28,6 +27,8 @@ import { brainServes, brainShared } from '../core/access/serves.ts';
 import { ownerMemberId } from '../core/access/owner.ts';
 import { isOwnerOnlySourceConfig } from '../core/access/owner-only.ts';
 import { isConnectorSourceKind } from '../core/persistence/connector-identity.ts';
+import { skillsSettingsLostOnRestore } from '../core/backup/restored-sources.ts';
+import { SOURCE_CONFIG_OBJECT_SQL } from '../core/source-config-sql.ts';
 import { writeThroughConfigured } from '../core/persistence/switches.ts';
 import { NOT_PAGE_EMBEDDING_LEASE } from '../core/page-embedding-lease.ts';
 import { gitChildEnv } from '../core/git-env.ts';
@@ -45,6 +46,7 @@ import { publicationEnabled, setSharedSkillPolicy } from '../core/shared-skills/
 import type { SharedSkillPolicy } from '../core/shared-skills/model.ts';
 import { resolverHome } from '../core/skills/resolver/paths.ts';
 import { PERSONAL_SKILLS_SOURCE_DEFAULT, SKILL_SOURCE_ID_RE } from '../core/skills/sync-bundle.ts';
+import { redactedErrorMessage } from '../core/audit/redact-connection-info.ts';
 
 export interface SkillBrainCallResult<T = Record<string, unknown>> {
   result: T;
@@ -78,7 +80,6 @@ export interface OpenSkillBrainOptions {
 
 const LOCAL_OPS: ReadonlyMap<string, Operation> = new Map(
   [
-    ...knownNamesOperations,
     ...skillsCatalogOperations,
     ...brainMembershipOperations,
     ...sourcesOperations.filter(op => op.name === 'whoami'),
@@ -91,11 +92,15 @@ const NOOP_LOGGER = { info() {}, warn() {}, error() {} };
 async function openDirectEngine(config: GBrainConfig): Promise<BrainEngine> {
   const { createEngine } = await import('../core/engine-factory.ts');
   const { connectWithRetry } = await import('../core/db.ts');
+  const { hasPendingMigrations } = await import('../core/migrate-pending.ts');
   const engineConfig = toEngineConfig(config);
   const engine = await createEngine(engineConfig);
   await connectWithRetry(engine, engineConfig, { noRetry: process.env.GBRAIN_NO_RETRY_CONNECT === '1' });
   try {
-    await engine.initSchema();
+    const { getDbUrlSource } = await import('../core/config.ts');
+    const { assertNotForeignDatabase } = await import('../core/foreign-database-guard.ts');
+    await assertNotForeignDatabase(engine, { source: getDbUrlSource() });
+    if (await hasPendingMigrations(engine)) await engine.initSchema({ ifNeeded: true });
   } catch (e) {
     await engine.disconnect().catch(() => {});
     throw e;
@@ -167,7 +172,7 @@ export function openSkillBrain(opts: OpenSkillBrainOptions = {}): SkillBrainClie
             source: callOpts.source ?? (typeof params.source_id === 'string' ? params.source_id : undefined),
             timeoutMs: opts.timeoutMs ?? 60_000,
           });
-          if (delegated.handled) return delegated.result as T;
+          if (delegated.handled) { (await import('../cli/op-notices.ts')).keepHostNotices(delegated.meta?.gbrain_notices); return delegated.result as T; }
         } catch (err) {
           // If PGLite lock is held by a resident serve that refused, errored, or failed IPC transport, propagate; never race PGLite.
           if (err instanceof OperationError || err instanceof PersistenceIpcTransportError) throw err;
@@ -197,66 +202,6 @@ export function openSkillBrain(opts: OpenSkillBrainOptions = {}): SkillBrainClie
       await eng.disconnect().catch(() => {});
     },
   };
-}
-
-export type KnownNamesFetchResult =
-  | { ok: true; people: KnownPerson[]; brain_scope: string; digest: string }
-  | { ok: false; code: string; message: string };
-
-/**
- * Fetch the full G8 known_names roster from the active brain (local host,
- * resident PGLite serve, or thin client over MCP). Never writes to disk and
- * never logs a name. Fails closed when the brain is unreachable or changes mid-page.
- */
-export async function fetchKnownNamesFromBrain(
-  opts: OpenSkillBrainOptions & { source?: string; maxPages?: number } = {},
-): Promise<KnownNamesFetchResult> {
-  let client: SkillBrainClient;
-  try {
-    client = openSkillBrain(opts);
-  } catch (err) {
-    return {
-      ok: false,
-      code: err instanceof OperationError ? err.code : 'no_brain',
-      message: err instanceof Error ? err.message : String(err),
-    };
-  }
-  try {
-    const people: KnownPerson[] = [];
-    let cursor: string | undefined;
-    let brainScope = '';
-    let digest = '';
-    const maxPages = opts.maxPages ?? 100;
-    for (let page = 0; page < maxPages; page++) {
-      const params: Record<string, unknown> = {
-        ...(opts.source ? { source_id: opts.source } : {}),
-        ...(cursor ? { cursor } : {}),
-      };
-      const res = await client.call<{
-        brain_scope?: string;
-        digest?: string;
-        people?: KnownPerson[];
-        next_cursor?: string;
-      }>('known_names', params, { source: opts.source });
-      if (typeof res?.brain_scope !== 'string' || typeof res?.digest !== 'string' || !Array.isArray(res?.people)) {
-        return { ok: false, code: 'known_names_unavailable', message: 'The brain returned an unexpected known_names response.' };
-      }
-      brainScope = res.brain_scope;
-      digest = res.digest;
-      people.push(...res.people);
-      if (!res.next_cursor) return { ok: true, people, brain_scope: brainScope, digest };
-      cursor = res.next_cursor;
-    }
-    return { ok: false, code: 'known_names_truncated', message: `known_names exceeded ${maxPages} pages; refusing partial names list.` };
-  } catch (err) {
-    return {
-      ok: false,
-      code: err instanceof OperationError ? err.code : 'known_names_unavailable',
-      message: err instanceof Error ? err.message : String(err),
-    };
-  } finally {
-    await client.close();
-  }
 }
 
 export interface BrainSharingStatus {
@@ -476,7 +421,8 @@ export async function provisionSkillSource(
   if (existing?.archived) {
     throw opError('source_changed', `Source "${sourceId}" is archived.`, 'Pick another source id or unarchive it before enabling skills there.');
   }
-  const existingOwnerOnly = existing ? isOwnerOnlySourceConfig(existing.config) : false;
+  const lost = existing ? await skillsSettingsLostOnRestore(engine, sourceId, existing.config) : null;
+  const existingOwnerOnly = existing ? isOwnerOnlySourceConfig(existing.config) || lost?.owner_only === true : false;
   if (!opts.ownerOnly && existingOwnerOnly) {
     throw opError(
       'invalid_params',
@@ -540,6 +486,8 @@ export async function provisionSkillSource(
         `UPDATE sources SET config = COALESCE(config, '{}'::jsonb) || '{"kind":"personal_skills","owner_only":true}'::jsonb WHERE id=$1 AND incarnation=$2::uuid`,
         [sourceId, existing.incarnation],
       );
+    } else if (lost?.kind === configObj.kind) {
+      await engine.updateSourceConfig(sourceId, { ...lost });
     }
     incarnation = existing.incarnation;
     root = ensureSafeRootDir(plannedRoot);
@@ -553,7 +501,7 @@ export async function provisionSkillSource(
         });
       } else {
         await engine.executeRaw(
-          'UPDATE sources SET local_path=$1 WHERE id=$2 AND incarnation=$3::uuid AND local_path IS NULL',
+          `UPDATE sources SET local_path=$1, config=${SOURCE_CONFIG_OBJECT_SQL} - ARRAY['managed_clone', 'url_clone']::text[] WHERE id=$2 AND incarnation=$3::uuid AND local_path IS NULL`,
           [root, sourceId, incarnation],
         );
       }

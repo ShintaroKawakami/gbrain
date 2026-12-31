@@ -131,6 +131,10 @@ async function seedEntityPage(slug: string, title: string, body = 'A synthetic t
 }
 
 describe('recall — G1B superset + budget packing', () => {
+  it('refuses a missing year instead of silently widening the recall window', async () => {
+    expect(await callRemote('recall', { since: '12/31' })).toMatchObject({ isError: true, body: { error: 'invalid_params' } });
+  });
+
   it('legacy-param recall keeps every legacy field shape and adds only the v1 fields', async () => {
     const r1 = await callRemote('remember', {
       fact: 'superset regression fact',
@@ -243,6 +247,20 @@ describe('remember — contract behavior', () => {
     expect(isError).toBe(true);
     expect(body.error).toBe('invalid_params');
     expect(body.suggestion).toContain('30d');
+  });
+
+  it('refuses ambiguous expiries without storing even a hidden fact', async () => {
+    const entity = 'projects/expiry-example';
+    for (const ttl of ['7', 'Dec 31', '2026-02-30T12:00:00Z']) {
+      const result = await callRemote('remember', { entity, fact: `Expiry example ${ttl}`, provenance: 'test', ttl });
+      expect(result).toMatchObject({ isError: true, body: { error: 'invalid_params' } });
+    }
+    expect(await engine.executeRaw('SELECT id FROM facts WHERE entity_slug = $1', [entity])).toEqual([]);
+    const saved = await callRemote('remember', { entity, fact: 'The studio closes at noon.', provenance: 'test', ttl: '7d' });
+    expect(saved.body.status).toBe('inserted');
+    const { body } = await callRemote('recall', { entity });
+    expect(body.facts).toMatchObject([{ fact_id: saved.body.id, valid_until: saved.body.valid_until }]);
+    expect(body.facts[0].fact).toContain('The studio closes at noon.');
   });
 
   it('treats a null-like entity STRING ("null") as absent — never entity_slug=\'null\' (#4755)', async () => {
@@ -793,7 +811,7 @@ describe('conformance runner — negative self-test [F3]', () => {
     );
     const failures = honest.results.filter(r => r.status === 'fail');
     expect(failures).toEqual([]);
-  }, 20_000); // v0.45.7: two full runConformance passes now exercise 7 verbs;
+  }, 120_000); // v0.45.7: four full runConformance passes (three mutations + honest) over 7 verbs; about 14s idle
 
   it('removes what it seeded: forgets its world fact and soft-deletes the synthetic conformance page', async () => {
     const report = await withNoEmbeddingProvider(() =>

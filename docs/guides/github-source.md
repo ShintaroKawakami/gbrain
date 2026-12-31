@@ -15,9 +15,21 @@ The feature is opt-in and dormant until you register a github-kind source.
 
 A fine-grained PAT with read permission on `Issues` and `Pull requests`
 (plus `Metadata`, which is mandatory) for the repos you want to track. The
-token must be reachable via an environment variable, by default `GH_TOKEN`.
-It is never stored in the brain; set it in the environment that runs
-`gbrain sync` (and `gbrain serve --http` if you use the webhook).
+token comes from an environment variable, by default `GH_TOKEN`, set where
+`gbrain sync` runs (and `gbrain serve --http` if you use the webhook), or from
+the credential vault. It is never stored in the brain.
+
+To use a saved token, leave `GH_TOKEN` empty, save the token once, register the
+source (step 2), then allow it. The last command shows which repositories the
+source would read and asks you first:
+
+```bash
+printf '%s' "$MY_TOKEN" | gbrain creds set github --stdin
+gbrain creds use github on --source gh
+```
+
+Private repositories that weren't in that list are not read until you allow them
+the same way. More: [Exa and GitHub keys](credential-vault.md#exa-and-github).
 
 ### 2. Register the source
 
@@ -65,8 +77,8 @@ interruptions resume on the next run). Subsequent sweeps use the `since`
 filter and only touch changed items.
 
 Dream cycle and autopilot pick the source up automatically: the cycle's
-`sync` phase runs every registered source, and the `extract` / `patterns` /
-`consolidate` phases turn resolved items into atoms, lessons and takes.
+`sync` phase runs every registered source, and the `extract` and
+`patterns` phases turn resolved items into atoms and lessons.
 
 ## Freshness model
 
@@ -83,6 +95,38 @@ Three layers, fastest to cheapest:
    re-enumerates everything, refreshes strays and deletes pages for items
    that vanished. Backed by the same mass-delete guard as git sources.
    It is the audit that catches anything the webhook or sweeps missed.
+
+### When an item is deleted on GitHub
+
+Its page leaves the brain.
+
+The page is hidden together with what you added to it: takes, timeline entries,
+tags and the facts saved in it. For 72 hours `gbrain restore <slug>` brings it back. After that
+GBrain keeps a copy that only you can read: `gbrain pages kept` lists it,
+`gbrain pages kept restore <id>` brings it back, and `gbrain pages kept erase <id>`
+deletes it for good ([what a deletion keeps](memory-boundaries.md)). A sync that
+finds the item still gone may hide a restored page again.
+
+The page's file goes with the page, unless it holds text of your own. On a brain without managed writes,
+such a file stays on disk and the sync names it:
+
+`[github] the page of gh/acme-example/app/12.md left the brain. Its file … stays: it holds text that did not come from the sync.`
+
+Delete the file yourself once you no longer need it. If the item comes back,
+the sync leaves the file alone, and `gbrain sync --full` asks you to move or
+delete it first. A normal sync skips an item that hasn't changed since, without
+saying so.
+
+Two limits:
+
+- If the page's text was ever changed with gbrain, for example with `gbrain put`
+  or a timeline entry, the file stays unless it is still exactly what the sync
+  wrote before that. The reason is then `someone changed the text of the page
+  with gbrain, and the file may hold their words`.
+- Notes that a command read from the file into the brain look like the sync's
+  own text, so such a file is still deleted with its page. `gbrain import` does
+  that, and so does `gbrain reindex --markdown --repo`. Copy those notes to a
+  page of your own.
 
 Every page carries `synced_at` and the API `updated_at` in frontmatter, so
 staleness is measurable and the next sweep skips fresh pages.
@@ -179,6 +223,8 @@ repos are acknowledged but never materialized.
 - Body: description, every comment, reviews, review comments with file and
   line references. `#<n>` mentions and Closes/Fixes/Resolves references
   become wikilinks, so graph traversal works across the whole history.
+- Text you or an agent wrote on a page stays when the item changes: the sync
+  moves it to "Notes added to this page" at the end.
 
 ## Retrieval
 

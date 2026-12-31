@@ -215,7 +215,27 @@
       },
       {
         "category": "ops",
+        "name": "folder_env_names"
+      },
+      {
+        "category": "ops",
         "name": "graduation_interrupted"
+      },
+      {
+        "category": "ops",
+        "name": "custody"
+      },
+      {
+        "category": "ops",
+        "name": "mount_path_boundary"
+      },
+      {
+        "category": "ops",
+        "name": "spend_hook"
+      },
+      {
+        "category": "ops",
+        "name": "relay_parent_cards"
       },
       {
         "category": "meta",
@@ -263,15 +283,27 @@
       },
       {
         "category": "ops",
-        "name": "rust_engine_addon"
-      },
-      {
-        "category": "ops",
         "name": "ipc_socket_path"
       },
       {
         "category": "brain",
         "name": "text_projection_readiness"
+      },
+      {
+        "category": "ops",
+        "name": "rust_saves"
+      },
+      {
+        "category": "ops",
+        "name": "rust_files"
+      },
+      {
+        "category": "ops",
+        "name": "rust_embeddings"
+      },
+      {
+        "category": "ops",
+        "name": "rust_upkeep"
       },
       {
         "category": "ops",
@@ -515,6 +547,10 @@
       },
       {
         "category": "ops",
+        "name": "shadow_leftovers"
+      },
+      {
+        "category": "ops",
         "name": "database_encoding"
       },
       {
@@ -620,10 +656,6 @@
       {
         "category": "brain",
         "name": "timeline_history"
-      },
-      {
-        "category": "brain",
-        "name": "privacy_label_ignored"
       },
       {
         "category": "brain",
@@ -1063,6 +1095,10 @@
       },
       {
         "category": "brain",
+        "name": "backup_still_on"
+      },
+      {
+        "category": "brain",
         "name": "foreign_writers"
       },
       {
@@ -1119,7 +1155,7 @@
       },
       {
         "category": "brain",
-        "name": "auto_chronicle_default_on"
+        "name": "config_switch_words"
       },
       {
         "category": "brain",
@@ -1198,6 +1234,10 @@
         "name": "compiled_context_withdrawal_hygiene"
       },
       {
+        "category": "brain",
+        "name": "legacy_facts_read_guard"
+      },
+      {
         "category": "ops",
         "name": "two_consumers_on_host"
       },
@@ -1271,6 +1311,10 @@
       },
       {
         "category": "brain",
+        "name": "claimed_folder_sync"
+      },
+      {
+        "category": "brain",
         "name": "purge_mirror"
       },
       {
@@ -1280,6 +1324,10 @@
       {
         "category": "brain",
         "name": "missing_recorded_files"
+      },
+      {
+        "category": "brain",
+        "name": "stored_file_pointers"
       },
       {
         "category": "brain",
@@ -1332,6 +1380,10 @@
       {
         "category": "brain",
         "name": "storage_manifest"
+      },
+      {
+        "category": "brain",
+        "name": "libraries"
       },
       {
         "category": "brain",

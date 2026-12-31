@@ -200,6 +200,7 @@ test('conflicting bodies require reviewed decisions and modified artifacts canno
 }), 120_000);
 
 test('unchanged safety assessments reuse canonical stamps without fresh revision churn', async () => isolated(async engine => {
+  await engine.setConfig('content_sanity.junk_disposition', 'quarantine');
   const f = await fixture(engine, true, 'Just a moment...\n\nChecking your browser before accessing this website.\nVerify you are human.');
   await local(engine, f.registration, async () => {
     const { preview } = await runReconcilePreview(engine, { source_id: f.id, slug: f.slug });
@@ -807,6 +808,35 @@ test("a subject-'*' purge recorded after the preview makes it stale; an artifact
       if (target === claim) { expect(fresh.status).toBe('needs_resolution'); return; }
       expect(fresh.status).toBe('ready');
       const { globalPurges: _marker, ...legacyDatabase } = fresh.preimages.database;
+      const legacy = { ...fresh, preimages: { ...fresh.preimages, database: legacyDatabase } };
+      await expect(runReconcileApply(engine, { source_id: f.id, slug: f.slug, preview: legacy as typeof fresh, request_id: randomUUID() }))
+        .rejects.toMatchObject({ code: 'source_changed' });
+      expect(readFileSync(f.file)).toEqual(originalBytes);
+    });
+  }
+}), 120_000);
+
+// #12833: subject-'*' fact_withdrawals ride the preview as a compact count/latest marker (GlobalPurgeMarker):
+// a '*' withdrawal added after preview makes it stale, and a legacy artifact without globalWithdrawals reads stale too.
+test("a subject-'*' withdrawal recorded after the preview makes it stale; an artifact without globalWithdrawals is stale", async () => isolated(async engine => {
+  const claim = 'withdrawn after the reconciliation preview';
+  const fence = renderFactsTable([{ rowNum: 1, claim, kind: 'fact', confidence: 1, visibility: 'world', notability: 'medium', active: true, context: 'test evidence' }]);
+  const withdrawAll = (sourceId: string, text: string) => engine.executeRaw(
+    "INSERT INTO fact_withdrawals(source_id,visibility,subject,fact_hash) VALUES($1,'world','*',gbrain_fact_fingerprint($2))", [sourceId, text]);
+  for (const target of [claim, 'an unrelated claim withdrawn everywhere']) {
+    const f = await fixture(engine, false, `Facts: ${fence}`), originalBytes = readFileSync(f.file);
+    await local(engine, f.registration, async () => {
+      const { preview } = await runReconcilePreview(engine, { source_id: f.id, slug: f.slug });
+      expect(preview.preimages.database).not.toHaveProperty('globalWithdrawals');
+      await withdrawAll(f.id, target);
+      await expect(runReconcileApply(engine, { source_id: f.id, slug: f.slug, preview, request_id: randomUUID() })).rejects.toMatchObject({ code: 'source_changed' });
+      expect(readFileSync(f.file)).toEqual(originalBytes);
+      expect((await engine.readPageSnapshot(f.slug, { sourceId: f.id }))?.revision).toBe(f.snapshot.revision);
+      const fresh = (await runReconcilePreview(engine, { source_id: f.id, slug: f.slug })).preview;
+      expect(fresh.preimages.database.globalWithdrawals).toMatchObject({ count: 1 });
+      if (target === claim) { expect(fresh.status).toBe('needs_resolution'); return; }
+      expect(fresh.status).toBe('ready');
+      const { globalWithdrawals: _marker, ...legacyDatabase } = fresh.preimages.database;
       const legacy = { ...fresh, preimages: { ...fresh.preimages, database: legacyDatabase } };
       await expect(runReconcileApply(engine, { source_id: f.id, slug: f.slug, preview: legacy as typeof fresh, request_id: randomUUID() }))
         .rejects.toMatchObject({ code: 'source_changed' });

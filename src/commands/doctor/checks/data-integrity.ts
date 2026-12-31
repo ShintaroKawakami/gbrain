@@ -7,6 +7,7 @@
  * src/commands/doctor/registry.ts and src/core/doctor-categories.ts.
  */
 
+import { readSwitch } from '../../../core/config-switches.ts';
 import { startHeartbeat } from '../../../core/progress.ts';
 import {
   jsonbIntegrityCheck,
@@ -211,14 +212,11 @@ async function runCrossModal(ctx: DoctorContext): Promise<Check[]> {
           `Fix: \`gbrain backfill modality\``,
       });
     }
-  } catch {
-    // Engine probably doesn't have the modality column (pre-v0.27.1 brain) —
-    // skip silently. Auto-migration will land it on next upgrade.
-    checks.push({
-      name: 'cross_modal_modality_backfill',
-      status: 'ok',
-      message: 'modality column not present (pre-v0.27.1 brain); skipped',
-    });
+  } catch (e) {
+    // A pre-v0.27.1 brain has no such column until its next migration; any other failure measured nothing (#14967).
+    checks.push(isMissingSchemaObject(e, 'column', ['modality', 'embedding_image'])
+      ? { name: 'cross_modal_modality_backfill', status: 'ok', message: 'modality column not present (pre-v0.27.1 brain); skipped' }
+      : checkError('cross_modal_modality_backfill', 'count image chunks without modality=image', e, { details: { health: 'unknown' } }));
   }
 
   // v0.36 Phase 3 — unified_multimodal coverage (D21 source-aware).
@@ -228,10 +226,8 @@ async function runCrossModal(ctx: DoctorContext): Promise<Check[]> {
   // Source-aware: a global 95% can hide 0% coverage for a specific source.
   progress.heartbeat('unified_multimodal_coverage');
   try {
-    const unifiedFlag = await engine.getConfig('search.unified_multimodal').catch(() => null);
-    const unifiedOnlyFlag = await engine.getConfig('search.unified_multimodal_only').catch(() => null);
-    const unifiedOn = unifiedFlag === 'true' || unifiedFlag === '1';
-    const unifiedOnlyOn = unifiedOnlyFlag === 'true' || unifiedOnlyFlag === '1';
+    const unifiedOn = await readSwitch(engine, 'search.unified_multimodal', false).catch(() => false);
+    const unifiedOnlyOn = await readSwitch(engine, 'search.unified_multimodal_only', false).catch(() => false);
 
     if (!unifiedOn) {
       checks.push({
@@ -289,13 +285,10 @@ async function runCrossModal(ctx: DoctorContext): Promise<Check[]> {
         });
       }
     }
-  } catch {
-    // Column probably not present (pre-v0.36 brain pre-migration); skip silently.
-    checks.push({
-      name: 'unified_multimodal_coverage',
-      status: 'ok',
-      message: 'embedding_multimodal column not present yet; skipped',
-    });
+  } catch (e) {
+    checks.push(isMissingSchemaObject(e, 'column', ['embedding_multimodal', 'cc.embedding_multimodal'])
+      ? { name: 'unified_multimodal_coverage', status: 'ok', message: 'embedding_multimodal column not present yet; skipped' }
+      : checkError('unified_multimodal_coverage', 'measure multimodal embedding coverage', e, { details: { health: 'unknown' } }));
   }
   return checks;
 }
