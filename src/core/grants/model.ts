@@ -24,9 +24,9 @@ export const PRIVATE_PAGES_GRANTS: readonly PrivatePagesGrant[] = ['none', 'gran
  */
 export type PrivateFactsGrant = PrivatePagesGrant;
 
-/** Access-token lifetime bounds for every per-client override and the server default: 1 minute to 90 days. */
+/** Access-token lifetime bounds for every per-client override and the server default: 1 minute to 365 days. */
 export const TOKEN_TTL_MIN_SECONDS = 60;
-export const TOKEN_TTL_MAX_SECONDS = 7_776_000;
+export const TOKEN_TTL_MAX_SECONDS = 31_536_000;
 
 /** SQL NULL operation snapshots preserve legacy clients; [] grants no operations. */
 export interface ClientGrant {

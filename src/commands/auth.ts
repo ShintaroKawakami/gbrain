@@ -466,7 +466,7 @@ export function parseTokenTtl(raw: string, hint: string): number {
   const v = Number(raw);
   if (!Number.isInteger(v) || v < TOKEN_TTL_MIN_SECONDS || v > TOKEN_TTL_MAX_SECONDS) {
     throw new Error(
-      `--token-ttl must be an integer number of seconds between ${TOKEN_TTL_MIN_SECONDS} and ${TOKEN_TTL_MAX_SECONDS} (90 days); got ${JSON.stringify(raw)}. ${hint}`,
+      `--token-ttl must be an integer number of seconds between ${TOKEN_TTL_MIN_SECONDS} and ${TOKEN_TTL_MAX_SECONDS} (${TOKEN_TTL_MAX_SECONDS / 86400} days); got ${JSON.stringify(raw)}. ${hint}`,
     );
   }
   return v;

@@ -454,19 +454,22 @@ in `prerequisites[]` as `{operation, prerequisite, fix}`):
 
 ### Access-token lifetime
 
-An access token lives at most 90 days (7,776,000 seconds), whatever a
+An access token lives at most 365 days (31,536,000 seconds), whatever a
 client's stored lifetime or the server's `serve --http --token-ttl` says.
-`--token-ttl` and every grant editor accept 60 to 7,776,000 seconds; `serve`
+`--token-ttl` and every grant editor accept 60 to 31,536,000 seconds; `serve`
 refuses anything else at startup.
 
-Upgrading to this release brings older settings inside that range once:
+An earlier release ran a one-time 90-day clamp migration (already applied on
+existing brains; its rules stay frozen at 90 days). That upgrade brought older
+settings inside the 90-day range:
 
-- A stored client lifetime above 90 days becomes 90 days. One below 60 seconds
-  becomes 60 seconds, and a zero or negative one becomes the server default.
+- A stored client lifetime above 90 days became 90 days. One below 60 seconds
+  became 60 seconds, and a zero or negative one became the server default.
   Each change bumps the client's grant revision and writes an audit row.
 - Access tokens already issued expire no later than 90 days after they were
   issued. A token older than that stops working. No expiry is extended.
-  Refresh tokens and legacy bearer tokens are unchanged.
+  Refresh tokens and legacy bearer tokens are unchanged. Tokens issued after
+  the clamp follow the current 365-day ceiling.
 
 `gbrain auth clients` marks each affected client (`token_lifetime_clamped` in
 `--json`). A client with a refresh token or machine credentials gets a new
@@ -478,7 +481,7 @@ it issues tokens under the new limit.
 When `whoami` reports `token_ttl_invalid`, the stored lifetime is outside the
 range and every grant change is refused until it is fixed. Add the
 `--token-ttl <APPROVED_TTL_SECONDS>` choice from its repair template, for
-example `gbrain auth rescope-client CLIENT_ID --token-ttl 7776000 --dry-run --json`,
+example `gbrain auth rescope-client CLIENT_ID --token-ttl 31536000 --dry-run --json`,
 then apply the same flags without `--dry-run`.
 
 ## One token, several people

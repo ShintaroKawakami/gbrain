@@ -96,7 +96,7 @@ export function GrantFields({ draft, setDraft, sources, catalog, existing = fals
       <div><label htmlFor="grant-budget">Daily delegated spend (USD)</label><input id="grant-budget" value={draft.budget} onChange={e => change('budget', e.target.value)} placeholder="unlimited" />
         <p className="grant-help">Use unlimited for no spending cap, or an amount such as 2.50.</p></div>
     </div>
-    <div style={field}><label htmlFor="grant-ttl">Future access token lifetime (seconds)</label><input id="grant-ttl" type="number" min={0} max={7776000} step={1} value={draft.ttl} onChange={e => change('ttl', e.target.value)} />
+    <div style={field}><label htmlFor="grant-ttl">Future access token lifetime (seconds)</label><input id="grant-ttl" type="number" min={0} max={31536000} step={1} value={draft.ttl} onChange={e => change('ttl', e.target.value)} />
       <p className="grant-help">Renewable: 3600 (1 hour). Static bearer: 2592000 (30 days). 0 uses the server default. Existing tokens keep their expiry.</p></div>
     <details style={field}><summary>Advanced permissions</summary>
       <label htmlFor="grant-scopes">Scope override</label><input id="grant-scopes" value={draft.scopes} onChange={e => change('scopes', e.target.value)} placeholder="Use profile scopes" />

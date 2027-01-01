@@ -1,7 +1,7 @@
 import type { BrainEngine } from '../core/engine.ts';
 import express, { type Express, type Request, type Response, type RequestHandler } from 'express';
 import { normalizeScopesInput } from '../core/scope.ts';
-import { GRANT_PROFILES, GrantError, grantFromRow, normalizeGrantBrain, storedClientGrant, type ClientGrant, type GrantPatch, type MemoryLimits } from '../core/grants/model.ts';
+import { GRANT_PROFILES, GrantError, TOKEN_TTL_MAX_SECONDS, TOKEN_TTL_MIN_SECONDS, grantFromRow, normalizeGrantBrain, storedClientGrant, type ClientGrant, type GrantPatch, type MemoryLimits } from '../core/grants/model.ts';
 import { grantValidationContext, validateClientGrant, resolveGrantProfile, grantCatalog, heldMemoryLimits, readClientGrant, rescopeClientGrant, delegationReasons } from '../core/grants/service.ts';
 import { provisionHarnessGrant } from './mcp-provision.ts';
 import { publicHarnessMetadata } from '../core/harness/registry.ts';
@@ -67,8 +67,8 @@ export function parseAdminGrantRequest(body: Record<string, unknown>, existing?:
   const ttl = body.tokenTtlSeconds !== undefined ? body.tokenTtlSeconds : body.tokenTtl;
   if (ttl !== undefined) {
     if (ttl === null || ttl === 0) patch.tokenTtlSeconds = null;
-    else if ((typeof ttl === 'number' || typeof ttl === 'string') && Number.isSafeInteger(Number(ttl)) && Number(ttl) >= 60 && Number(ttl) <= 7776000) patch.tokenTtlSeconds = Number(ttl);
-    else invalid('tokenTtl', 'an integer from 60 to 7776000 seconds, or null for the server default');
+    else if ((typeof ttl === 'number' || typeof ttl === 'string') && Number.isSafeInteger(Number(ttl)) && Number(ttl) >= TOKEN_TTL_MIN_SECONDS && Number(ttl) <= TOKEN_TTL_MAX_SECONDS) patch.tokenTtlSeconds = Number(ttl);
+    else invalid('tokenTtl', `an integer from ${TOKEN_TTL_MIN_SECONDS} to ${TOKEN_TTL_MAX_SECONDS} seconds, or null for the server default`);
   }
   for (const field of ['dryRun', 'repair'] as const) if (body[field] !== undefined && typeof body[field] !== 'boolean') invalid(field, 'a boolean');
   if (body.expectedRevision !== undefined && (typeof body.expectedRevision !== 'number' || !Number.isSafeInteger(body.expectedRevision) || body.expectedRevision < 0)) invalid('expectedRevision', 'a nonnegative integer');
