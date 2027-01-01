@@ -273,7 +273,7 @@ describe('--token-ttl (cathedral-6 T2)', () => {
 
   test('accepts the bounds and passes the value through', () => {
     expect(parseRegisterClientArgs(['--token-ttl', String(TOKEN_TTL_MIN_SECONDS)]).tokenTtlSeconds).toBe(60);
-    expect(parseRegisterClientArgs(['--token-ttl', String(TOKEN_TTL_MAX_SECONDS)]).tokenTtlSeconds).toBe(7_776_000);
+    expect(parseRegisterClientArgs(['--token-ttl', String(TOKEN_TTL_MAX_SECONDS)]).tokenTtlSeconds).toBe(31_536_000);
     expect(parseRegisterClientArgs(['--token-ttl', '2592000']).tokenTtlSeconds).toBe(2_592_000);
   });
 
@@ -281,10 +281,10 @@ describe('--token-ttl (cathedral-6 T2)', () => {
     expect(parseRegisterClientArgs([]).tokenTtlSeconds).toBeUndefined();
   });
 
-  test.each([['0'], ['-1'], ['abc'], ['10000000'], ['59'], ['3600.5']])(
+  test.each([['0'], ['-1'], ['abc'], ['40000000'], ['59'], ['3600.5']])(
     'rejects %s with the range in the message',
     (raw) => {
-      expect(() => parseRegisterClientArgs(['--token-ttl', raw])).toThrow(/between 60 and 7776000/);
+      expect(() => parseRegisterClientArgs(['--token-ttl', raw])).toThrow(/between 60 and 31536000/);
     },
   );
 

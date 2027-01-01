@@ -27,6 +27,7 @@ import { testBackends } from './helpers/test-backends.ts';
 const TEN_YEARS = 315_360_000;
 const DAY = 86_400;
 const NINETY_DAYS = 7_776_000;
+const ONE_YEAR = 31_536_000;
 
 for (const kind of testBackends()) {
   describe(`OAuth access-token lifetime ceiling (${kind})`, () => {
@@ -74,20 +75,20 @@ for (const kind of testBackends()) {
       await runMigrations(engine);
     };
 
-    test('a stored override above the maximum issues a 90-day token', async () => {
+    test('a stored override above the maximum issues a one-year token', async () => {
       const { clientId, clientSecret } = await machineClient('ttl-override-example');
       await storeTtl(clientId, TEN_YEARS);
       const tokens = await provider.exchangeClientCredentials(clientId, clientSecret!, 'read');
-      expect(tokens.expires_in).toBe(NINETY_DAYS);
+      expect(tokens.expires_in).toBe(ONE_YEAR);
       const auth = await provider.verifyAccessToken(tokens.access_token);
-      expect(auth.expiresAt! - Math.floor(Date.now() / 1000)).toBeLessThanOrEqual(NINETY_DAYS);
+      expect(auth.expiresAt! - Math.floor(Date.now() / 1000)).toBeLessThanOrEqual(ONE_YEAR);
     });
 
-    test('a server default above the maximum issues a 90-day token', async () => {
+    test('a server default above the maximum issues a one-year token', async () => {
       const longDefault = providerFor(TEN_YEARS);
       const { clientId, clientSecret } = await longDefault.registerClientManual('ttl-default-example', ['client_credentials'], 'read', [], 'default');
       const tokens = await longDefault.exchangeClientCredentials(clientId, clientSecret!, 'read');
-      expect(tokens.expires_in).toBe(NINETY_DAYS);
+      expect(tokens.expires_in).toBe(ONE_YEAR);
     });
 
     test('upgrade clamps stored lifetimes and outstanding access tokens, audited and re-runnable', async () => {
@@ -178,7 +179,7 @@ for (const kind of testBackends()) {
       await issued;
       const rows = await engine.executeRaw<{ over: string }>(
         `SELECT count(*) AS over FROM oauth_tokens WHERE client_id = $1 AND token_type = 'access'
-           AND expires_at > FLOOR(EXTRACT(EPOCH FROM created_at))::bigint + $2`, [clientId, NINETY_DAYS]);
+           AND expires_at > FLOOR(EXTRACT(EPOCH FROM created_at))::bigint + $2`, [clientId, ONE_YEAR]);
       expect(Number(rows[0]!.over)).toBe(0);
     }, 60_000);
 
@@ -202,7 +203,7 @@ describe('serve --token-ttl bounds', () => {
   for (const value of [String(TEN_YEARS), 'abc', '0', '']) {
     test(`--token-ttl ${JSON.stringify(value)} is refused before the server starts`, async () => {
       await expect(runServe({} as BrainEngine, ['--http', '--token-ttl', value])).rejects.toThrow(
-        '--token-ttl must be an integer number of seconds between 60 and 7776000 (90 days)');
+        '--token-ttl must be an integer number of seconds between 60 and 31536000 (365 days)');
     });
   }
 });

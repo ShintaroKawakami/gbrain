@@ -107,9 +107,9 @@ describe('parseAgentRegisterArgs', () => {
     expect(() => parseAgentRegisterArgs(['a', '--harness', 'codex', '--port', '70000'])).toThrow(/--port/);
   });
 
-  test.each([['0'], ['-1'], ['abc'], ['10000000']])('rejects --token-ttl %s', (raw) => {
+  test.each([['0'], ['-1'], ['abc'], ['40000000']])('rejects --token-ttl %s', (raw) => {
     expect(() => parseAgentRegisterArgs(['a', '--harness', 'codex', '--token-ttl', raw]))
-      .toThrow(/between 60 and 7776000/);
+      .toThrow(/between 60 and 31536000/);
   });
 
   test('name validation: shell-unsafe or uppercase names refused', () => {
